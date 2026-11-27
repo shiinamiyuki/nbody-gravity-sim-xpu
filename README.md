@@ -9,7 +9,7 @@ A clean, readable, high-performance 3D N-Body gravity simulator written in Rust 
   - **Barnes-Hut ($O(N \log N)$)** — configurable opening angle $\theta$
   - **3D Solid-Harmonics FMM ($O(N)$)** — arbitrary expansion order $p$, adaptive dual-tree traversal (DTT), branchless unpacked `M2L`, lock-free parallel disjoint-subtree execution
 - **CUDA GPU Gravity Solvers (`--features cuda`, via `cudarc`)**:
-  - **Direct ($O(N^2)$ tiled shared-memory)**, **Barnes-Hut ($O(N \log N)$ warp-coherent traversal)**, and **FMM ($O(N)$ GPU P2P + GPU M2L)**
+  - **Direct ($O(N^2)$ 2D Split-K tiled shared-memory)**, **Barnes-Hut ($O(N \log N)$ stackless warp-coherent rope traversal)**, and **FMM ($O(N)$ fully GPU: top-down BFS DTT, GPU scan/CSR, P2M, M2M, M2L, L2L, P2P, fused L2P + scatter)**
   - **Automatic Double-FP32 (`df32`) Emulation**: queries `CU_DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO`; automatically selects ~48-bit Dekker-Knuth double-fp32 emulation on consumer GPUs (e.g. RTX 5090, 1:64 FP64) and native `fp64` on datacenter GPUs (A100/H100/B200), plus explicit `fp64` / `df32` / `fp32` modes
 - **Symplectic Time Integration**: Velocity Verlet (Leapfrog) with energy & momentum diagnostics
 - **Accuracy Regression Suite**: CPU + CUDA regression tests verifying FMM kernel identities, exponential convergence in order $p$, Barnes-Hut convergence in $\theta$, `fp64` vs `df32` vs `fp32` accuracy hierarchy, Kepler/Figure-8 conservation, and binary export format

@@ -13,18 +13,16 @@ use cudarc::driver::{
 use cudarc::nvrtc::{CompileOptions, Ptx, compile_ptx_with_opts};
 use rayon::prelude::*;
 
-use crate::octree::{NO_CHILD, Octree};
-use crate::parallel::{current_num_threads, run_in_pool};
-use crate::solver::fmm::{
-    Complex, build_multipoles_full, collect_task_roots, finish_downward_and_l2p, fmm_mac,
-    harmonic_idx, num_coeffs,
-};
+use crate::octree::Octree;
+use crate::solver::fmm::num_coeffs;
 use crate::types::{ForceResult, GravitySolver, Particles, SimParams, Vec3};
 
 const KERNEL_SRC: &str = include_str!("../../cuda/nbody_kernels.cu");
 const DIRECT_BLOCK_SIZE: u32 = 128;
 const BH_BLOCK_SIZE: u32 = 128;
 const P2P_BLOCK_SIZE: u32 = 128;
+const FMM_WARP_BLOCK_SIZE: u32 = 128;
+const FMM_WARPS_PER_BLOCK: u32 = 4;
 const M2L_BLOCK_SIZE: u32 = 128;
 const M2L_WARPS_PER_BLOCK: u32 = 4;
 const PARALLEL_THRESHOLD: usize = 8_192;
@@ -161,18 +159,68 @@ struct BhNodeMetaF64 {
 unsafe impl DeviceRepr for BhNodeMetaF64 {}
 unsafe impl ValidAsZeroBits for BhNodeMetaF64 {}
 
-/// 16-byte FMM P2P work tile (up to 32 target particles from one leaf).
+/// 8-byte integer pair matching CUDA `Int2` (used for DTT queues and P2P particle ranges).
+#[repr(C, align(8))]
+#[derive(Debug, Clone, Copy, Default)]
+struct Int2 {
+    x: i32,
+    y: i32,
+}
+
+unsafe impl DeviceRepr for Int2 {}
+unsafe impl ValidAsZeroBits for Int2 {}
+
+/// 16-byte FMM P2P/L2P work tile (up to 64 target particles from one leaf).
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, Default)]
 struct P2pTile {
     start: i32,
     end: i32,
-    leaf: i32,
+    leaf_nid: i32,
     _pad: i32,
 }
 
 unsafe impl DeviceRepr for P2pTile {}
 unsafe impl ValidAsZeroBits for P2pTile {}
+
+/// 32-byte exact f64 node geometry for bit-exact GPU FMM MAC boundary fallback.
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, Default)]
+struct FmmNodeMac {
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    max_radius: f64,
+}
+
+unsafe impl DeviceRepr for FmmNodeMac {}
+unsafe impl ValidAsZeroBits for FmmNodeMac {}
+
+/// 16-byte FP32 node geometry for fast squared-distance GPU FMM MAC filtering.
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, Default)]
+struct FmmNodeMacF32 {
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    max_radius: f32,
+}
+
+unsafe impl DeviceRepr for FmmNodeMacF32 {}
+unsafe impl ValidAsZeroBits for FmmNodeMacF32 {}
+
+/// 16-byte compact FMM octree topology record matching CUDA `FmmNodeTopo`.
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, Default)]
+struct FmmNodeTopo {
+    start: i32,
+    end: i32,
+    subtree_end: i32,
+    depth: i32,
+}
+
+unsafe impl DeviceRepr for FmmNodeTopo {}
+unsafe impl ValidAsZeroBits for FmmNodeTopo {}
 
 /// Packed complex coefficient matching CUDA `Complex2<T>` for single 64/128-bit loads.
 #[repr(C)]
@@ -196,7 +244,11 @@ const _: () = assert!(size_of::<Complex2<Df32>>() == 16);
 const _: () = assert!(size_of::<Complex2<f64>>() == 16);
 const _: () = assert!(size_of::<BhNodeMetaF32>() == 16);
 const _: () = assert!(size_of::<BhNodeMetaF64>() == 32);
+const _: () = assert!(size_of::<Int2>() == 8);
 const _: () = assert!(size_of::<P2pTile>() == 16);
+const _: () = assert!(size_of::<FmmNodeMac>() == 32);
+const _: () = assert!(size_of::<FmmNodeMacF32>() == 16);
+const _: () = assert!(size_of::<FmmNodeTopo>() == 16);
 
 /// Generic GPU scalar abstraction eliminating fp64 / df32 / fp32 boilerplate on the Rust side.
 trait GpuScalar: DeviceRepr + ValidAsZeroBits + Copy + Default + Send + Sync + 'static {
@@ -211,9 +263,7 @@ trait GpuScalar: DeviceRepr + ValidAsZeroBits + Copy + Default + Send + Sync + '
     fn direct_fn(rt: &CudaRuntime) -> &CudaFunction;
     fn direct_reduce_fn(rt: &CudaRuntime) -> &CudaFunction;
     fn bh_fn(rt: &CudaRuntime) -> &CudaFunction;
-    fn p2p_fn(rt: &CudaRuntime) -> &CudaFunction;
-    fn m2l_p6_fn(rt: &CudaRuntime) -> &CudaFunction;
-    fn m2l_p10_fn(rt: &CudaRuntime) -> &CudaFunction;
+    fn fmm_kernels(rt: &CudaRuntime) -> &FmmKernelSet;
 }
 
 impl GpuScalar for f64 {
@@ -240,9 +290,7 @@ impl GpuScalar for f64 {
     fn direct_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_direct_fp64 }
     fn direct_reduce_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_direct_reduce_fp64 }
     fn bh_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_bh_fp64 }
-    fn p2p_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_p2p_fp64 }
-    fn m2l_p6_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_m2l_p6_fp64 }
-    fn m2l_p10_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_m2l_p10_fp64 }
+    fn fmm_kernels(rt: &CudaRuntime) -> &FmmKernelSet { &rt.fmm_fp64 }
 }
 
 impl GpuScalar for Df32 {
@@ -266,9 +314,7 @@ impl GpuScalar for Df32 {
     fn direct_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_direct_df32 }
     fn direct_reduce_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_direct_reduce_df32 }
     fn bh_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_bh_df32 }
-    fn p2p_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_p2p_df32 }
-    fn m2l_p6_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_m2l_p6_df32 }
-    fn m2l_p10_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_m2l_p10_df32 }
+    fn fmm_kernels(rt: &CudaRuntime) -> &FmmKernelSet { &rt.fmm_df32 }
 }
 
 impl GpuScalar for f32 {
@@ -292,9 +338,7 @@ impl GpuScalar for f32 {
     fn direct_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_direct_fp32 }
     fn direct_reduce_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_direct_reduce_fp32 }
     fn bh_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_bh_fp32 }
-    fn p2p_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_p2p_fp32 }
-    fn m2l_p6_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_m2l_p6_fp32 }
-    fn m2l_p10_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_m2l_p10_fp32 }
+    fn fmm_kernels(rt: &CudaRuntime) -> &FmmKernelSet { &rt.fmm_fp32 }
 }
 
 #[inline]
@@ -333,6 +377,29 @@ fn ensure_device_uninit<T: DeviceRepr>(
         return;
     }
     *slot = Some(unsafe { stream.alloc::<T>(cap) }.unwrap());
+}
+
+/// Grow a cached device buffer to at least `min_cap` elements while preserving the first
+/// `preserve_len` elements via device-to-device copy (geometric 2x growth prevents churn).
+fn ensure_device_preserving<T: DeviceRepr>(
+    stream: &Arc<CudaStream>,
+    slot: &mut Option<CudaSlice<T>>,
+    min_cap: usize,
+    preserve_len: usize,
+) {
+    let cur_cap = slot.as_ref().map_or(0, |b| b.len());
+    if cur_cap >= min_cap.max(1) {
+        return;
+    }
+    let new_cap = min_cap.max(cur_cap * 2).max(1024);
+    let mut next = unsafe { stream.alloc::<T>(new_cap) }.unwrap();
+    if preserve_len > 0
+        && let Some(old) = slot.as_ref()
+    {
+        let mut dst = next.slice_mut(0..preserve_len);
+        stream.memcpy_dtod(&old.slice(0..preserve_len), &mut dst).unwrap();
+    }
+    *slot = Some(next);
 }
 
 /// Upload `data` (ideally backed by pinned host memory) into a cached device buffer.
@@ -445,6 +512,43 @@ fn unpack_out4_to_force_result<T: GpuScalar>(
     }
 }
 
+struct FmmKernelSet {
+    p2m_p6: CudaFunction,
+    p2m_p10: CudaFunction,
+    m2m_p6: CudaFunction,
+    m2m_p10: CudaFunction,
+    m2l_p6: CudaFunction,
+    m2l_p10: CudaFunction,
+    l2l_p6: CudaFunction,
+    l2l_p10: CudaFunction,
+    p2p: CudaFunction,
+    l2p_p6: CudaFunction,
+    l2p_p10: CudaFunction,
+}
+
+impl FmmKernelSet {
+    fn load(module: &Arc<CudaModule>, suffix: &str) -> Result<Self, String> {
+        let get = |name: String| {
+            module
+                .load_function(&name)
+                .map_err(|e| format!("failed to load CUDA kernel '{name}': {e}"))
+        };
+        Ok(Self {
+            p2m_p6: get(format!("fmm_p2m_p6_{suffix}"))?,
+            p2m_p10: get(format!("fmm_p2m_p10_{suffix}"))?,
+            m2m_p6: get(format!("fmm_m2m_p6_{suffix}"))?,
+            m2m_p10: get(format!("fmm_m2m_p10_{suffix}"))?,
+            m2l_p6: get(format!("fmm_m2l_p6_{suffix}"))?,
+            m2l_p10: get(format!("fmm_m2l_p10_{suffix}"))?,
+            l2l_p6: get(format!("fmm_l2l_p6_{suffix}"))?,
+            l2l_p10: get(format!("fmm_l2l_p10_{suffix}"))?,
+            p2p: get(format!("fmm_p2p_{suffix}"))?,
+            l2p_p6: get(format!("fmm_l2p_p6_{suffix}"))?,
+            l2p_p10: get(format!("fmm_l2p_p10_{suffix}"))?,
+        })
+    }
+}
+
 /// Shared CUDA context, default stream, and compiled kernel module.
 pub struct CudaRuntime {
     pub ctx: Arc<CudaContext>,
@@ -463,16 +567,15 @@ pub struct CudaRuntime {
     f_bh_df32: CudaFunction,
     f_bh_fp32: CudaFunction,
 
-    f_p2p_fp64: CudaFunction,
-    f_p2p_df32: CudaFunction,
-    f_p2p_fp32: CudaFunction,
+    f_fmm_dtt_step: CudaFunction,
+    f_fmm_scan_blocks: CudaFunction,
+    f_fmm_scan_add: CudaFunction,
+    f_fmm_scatter_m2l_csr: CudaFunction,
+    f_fmm_scatter_p2p_csr: CudaFunction,
 
-    f_m2l_p6_fp64: CudaFunction,
-    f_m2l_p6_df32: CudaFunction,
-    f_m2l_p6_fp32: CudaFunction,
-    f_m2l_p10_fp64: CudaFunction,
-    f_m2l_p10_df32: CudaFunction,
-    f_m2l_p10_fp32: CudaFunction,
+    fmm_fp64: FmmKernelSet,
+    fmm_df32: FmmKernelSet,
+    fmm_fp32: FmmKernelSet,
 }
 
 impl CudaRuntime {
@@ -515,15 +618,14 @@ impl CudaRuntime {
             f_bh_fp64: load("barnes_hut_fp64")?,
             f_bh_df32: load("barnes_hut_df32")?,
             f_bh_fp32: load("barnes_hut_fp32")?,
-            f_p2p_fp64: load("fmm_p2p_fp64")?,
-            f_p2p_df32: load("fmm_p2p_df32")?,
-            f_p2p_fp32: load("fmm_p2p_fp32")?,
-            f_m2l_p6_fp64: load("fmm_m2l_p6_fp64")?,
-            f_m2l_p6_df32: load("fmm_m2l_p6_df32")?,
-            f_m2l_p6_fp32: load("fmm_m2l_p6_fp32")?,
-            f_m2l_p10_fp64: load("fmm_m2l_p10_fp64")?,
-            f_m2l_p10_df32: load("fmm_m2l_p10_df32")?,
-            f_m2l_p10_fp32: load("fmm_m2l_p10_fp32")?,
+            f_fmm_dtt_step: load("fmm_dtt_step")?,
+            f_fmm_scan_blocks: load("fmm_scan_blocks")?,
+            f_fmm_scan_add: load("fmm_scan_add")?,
+            f_fmm_scatter_m2l_csr: load("fmm_scatter_m2l_csr")?,
+            f_fmm_scatter_p2p_csr: load("fmm_scatter_p2p_csr")?,
+            fmm_fp64: FmmKernelSet::load(&module, "fp64")?,
+            fmm_df32: FmmKernelSet::load(&module, "df32")?,
+            fmm_fp32: FmmKernelSet::load(&module, "fp32")?,
             ctx,
             stream,
             module,
@@ -1313,59 +1415,106 @@ impl GravitySolver for GpuBarnesHutSolver {
 }
 
 // =============================================================================
-// 3. GPU-Accelerated 3D Solid-Harmonics FMM O(N) Solver (GPU P2P + GPU M2L)
+// 3. Fully-GPU 3D Solid-Harmonics FMM O(N) Solver
+//    (GPU P2M -> M2M -> On-The-Fly Rope DTT M2L & P2P -> L2L -> L2P + Scatter)
 // =============================================================================
 
 struct FmmBuffers<T> {
     h_bodies: Option<PinnedHostSlice<Body4<T>>>,
-    h_out: Option<PinnedHostSlice<Out4<T>>>,
+    h_perm: Option<PinnedHostSlice<i32>>,
     h_node_geom: Option<PinnedHostSlice<Body4<T>>>,
-    h_rtgt: Option<PinnedHostSlice<T>>,
-    h_mfull: Option<PinnedHostSlice<Complex2<T>>>,
-    h_lre: Option<PinnedHostSlice<T>>,
-    h_lim: Option<PinnedHostSlice<T>>,
+    h_node_mac_f32: Option<PinnedHostSlice<FmmNodeMacF32>>,
+    h_node_mac: Option<PinnedHostSlice<FmmNodeMac>>,
+    h_node_topo: Option<PinnedHostSlice<FmmNodeTopo>>,
+    h_leaves: Option<PinnedHostSlice<i32>>,
+    h_level_nodes: Option<PinnedHostSlice<i32>>,
+    h_target_order: Option<PinnedHostSlice<i32>>,
+    h_tiles: Option<PinnedHostSlice<P2pTile>>,
+    h_counters: Option<PinnedHostSlice<i32>>,
+    h_out: Option<PinnedHostSlice<Out4<T>>>,
 
     d_bodies: Option<CudaSlice<Body4<T>>>,
-    d_tiles: Option<CudaSlice<P2pTile>>,
-    d_p2p_off: Option<CudaSlice<i64>>,
-    d_p2p_s0: Option<CudaSlice<i32>>,
-    d_p2p_s1: Option<CudaSlice<i32>>,
-    d_out: Option<CudaSlice<Out4<T>>>,
-
+    d_perm: Option<CudaSlice<i32>>,
     d_node_geom: Option<CudaSlice<Body4<T>>>,
-    d_rtgt: Option<CudaSlice<T>>,
-    d_mfull: Option<CudaSlice<Complex2<T>>>,
-    d_active_tgts: Option<CudaSlice<i32>>,
-    d_m2l_off: Option<CudaSlice<i64>>,
+    d_node_mac_f32: Option<CudaSlice<FmmNodeMacF32>>,
+    d_node_mac: Option<CudaSlice<FmmNodeMac>>,
+    d_node_topo: Option<CudaSlice<FmmNodeTopo>>,
+    d_leaves: Option<CudaSlice<i32>>,
+    d_level_nodes: Option<CudaSlice<i32>>,
+    d_target_order: Option<CudaSlice<i32>>,
+    d_tiles: Option<CudaSlice<P2pTile>>,
+
+    // GPU BFS DTT & CSR builder buffers (cached & geometrically grown on GPU).
+    d_q_a: Option<CudaSlice<Int2>>,
+    d_q_b: Option<CudaSlice<Int2>>,
+    d_m2l_pairs: Option<CudaSlice<Int2>>,
+    d_p2p_pairs: Option<CudaSlice<Int2>>,
+    d_counters: Option<CudaSlice<i32>>,
+    d_m2l_counts: Option<CudaSlice<i32>>,
+    d_p2p_counts: Option<CudaSlice<i32>>,
+    d_m2l_offsets: Option<CudaSlice<i32>>,
+    d_p2p_offsets: Option<CudaSlice<i32>>,
+    d_cursor: Option<CudaSlice<i32>>,
     d_m2l_src: Option<CudaSlice<i32>>,
-    d_lre: Option<CudaSlice<T>>,
-    d_lim: Option<CudaSlice<T>>,
+    d_p2p_ranges: Option<CudaSlice<Int2>>,
+    d_scan0: Option<CudaSlice<i32>>,
+    d_scan1: Option<CudaSlice<i32>>,
+    d_scan2: Option<CudaSlice<i32>>,
+    d_scan3: Option<CudaSlice<i32>>,
+    d_scan4: Option<CudaSlice<i32>>,
+
+    d_mfull: Option<CudaSlice<Complex2<T>>>,
+    d_lhalf: Option<CudaSlice<Complex2<T>>>,
+    d_p2p_out: Option<CudaSlice<Out4<T>>>,
+    d_out: Option<CudaSlice<Out4<T>>>,
 }
 
 impl<T> Default for FmmBuffers<T> {
     fn default() -> Self {
         Self {
             h_bodies: None,
-            h_out: None,
+            h_perm: None,
             h_node_geom: None,
-            h_rtgt: None,
-            h_mfull: None,
-            h_lre: None,
-            h_lim: None,
+            h_node_mac_f32: None,
+            h_node_mac: None,
+            h_node_topo: None,
+            h_leaves: None,
+            h_level_nodes: None,
+            h_target_order: None,
+            h_tiles: None,
+            h_counters: None,
+            h_out: None,
             d_bodies: None,
-            d_tiles: None,
-            d_p2p_off: None,
-            d_p2p_s0: None,
-            d_p2p_s1: None,
-            d_out: None,
+            d_perm: None,
             d_node_geom: None,
-            d_rtgt: None,
-            d_mfull: None,
-            d_active_tgts: None,
-            d_m2l_off: None,
+            d_node_mac_f32: None,
+            d_node_mac: None,
+            d_node_topo: None,
+            d_leaves: None,
+            d_level_nodes: None,
+            d_target_order: None,
+            d_tiles: None,
+            d_q_a: None,
+            d_q_b: None,
+            d_m2l_pairs: None,
+            d_p2p_pairs: None,
+            d_counters: None,
+            d_m2l_counts: None,
+            d_p2p_counts: None,
+            d_m2l_offsets: None,
+            d_p2p_offsets: None,
+            d_cursor: None,
             d_m2l_src: None,
-            d_lre: None,
-            d_lim: None,
+            d_p2p_ranges: None,
+            d_scan0: None,
+            d_scan1: None,
+            d_scan2: None,
+            d_scan3: None,
+            d_scan4: None,
+            d_mfull: None,
+            d_lhalf: None,
+            d_p2p_out: None,
+            d_out: None,
         }
     }
 }
@@ -1500,6 +1649,7 @@ impl GpuFmmSolver {
     ) -> ForceResult {
         let n = tree.x.len();
         let num_nodes = tree.nodes.len();
+        let num_leaves = tree.leaves.len();
         let p = self.order;
         let nc = num_coeffs(p);
         let nf = (p + 1) * (p + 1);
@@ -1507,27 +1657,45 @@ impl GpuFmmSolver {
         let stream = &self.rt.stream;
 
         let t_pre = Instant::now();
-        // 1. Parallel CPU P2M + M2M upward pass & unpacked full multipoles.
-        let m_full = build_multipoles_full(tree, p, self.max_leaf_size, params.num_threads);
-
-        // 2. Build coalesced CSR M2L & P2P interaction lists + LPT-sorted work tiles.
-        let lists = build_fmm_csr_lists(tree, self.theta, params.softening, p, params.num_threads);
-
         let root_center = tree.nodes[0].center;
         let root_scale = nearest_pow2(tree.nodes[0].half_size.max(params.softening).max(1e-30));
         let inv_scale = 1.0 / root_scale;
+        let root_half_norm = tree.nodes[0].half_size * inv_scale;
 
         let g_one = T::from_f64(1.0);
         let eps_scaled = params.softening * inv_scale;
         let eps2 = T::from_f64(eps_scaled * eps_scaled);
-        let has_m2l = !lists.active_m2l_tgts.is_empty();
-        let num_tiles_i32 = i32::try_from(lists.p2p_tiles.len()).expect("P2P tile count exceeds i32");
+        let soft_guard = if params.softening > 0.0 {
+            (2.0 * p as f64).clamp(4.0, 20.0) * eps_scaled
+        } else {
+            0.0
+        };
+        let theta = self.theta;
 
-        let mut r_tgt_raw = Vec::new();
+        // Build internal level lists (for M2M bottom-up and L2L top-down) + depth-sorted orders.
+        let max_depth = tree.levels.len().saturating_sub(1);
+        let mut level_ranges: Vec<(i32, i32)> = Vec::with_capacity(max_depth);
+        let mut level_internal_count = 0usize;
+        for d in 0..max_depth {
+            let start = level_internal_count;
+            for &nid in &tree.levels[d] {
+                if !tree.nodes[nid as usize].is_leaf {
+                    level_internal_count += 1;
+                }
+            }
+            level_ranges.push((start as i32, (level_internal_count - start) as i32));
+        }
+
+        // Count 64-particle leaf tiles for P2P (2 targets/lane) and L2P+scatter.
+        let mut num_tiles = 0usize;
+        for &leaf_u32 in &tree.leaves {
+            num_tiles += tree.nodes[leaf_u32 as usize].count().div_ceil(64);
+        }
+
         let mut guard = self.cache.lock().unwrap();
         let buf = T::fmm_buffers(&mut guard);
 
-        // Pack tree-ordered particles into pinned memory in parallel.
+        // Pack compact SoA/AoS arrays into cached pinned memory (ZERO CPU FMM math or DTT!).
         {
             let h_bodies = ensure_pinned(ctx, &mut buf.h_bodies, n);
             fill_bodies_shifted_scaled(
@@ -1539,71 +1707,152 @@ impl GpuFmmSolver {
                 root_center,
                 inv_scale,
             );
-        }
 
-        if has_m2l {
-            r_tgt_raw.resize(num_nodes, 1.0);
+            let h_perm = ensure_pinned(ctx, &mut buf.h_perm, n);
+            if n >= PARALLEL_THRESHOLD {
+                h_perm
+                    .par_iter_mut()
+                    .zip(tree.perm.par_iter())
+                    .for_each(|(dst, &orig)| *dst = orig as i32);
+            } else {
+                for (dst, &orig) in h_perm.iter_mut().zip(tree.perm.iter()) {
+                    *dst = orig as i32;
+                }
+            }
+
             let h_geom = ensure_pinned(ctx, &mut buf.h_node_geom, num_nodes);
-            let h_rtgt = ensure_pinned(ctx, &mut buf.h_rtgt, num_nodes);
+            let h_mac_f32 = ensure_pinned(ctx, &mut buf.h_node_mac_f32, num_nodes);
+            let h_mac = ensure_pinned(ctx, &mut buf.h_node_mac, num_nodes);
+            let h_topo = ensure_pinned(ctx, &mut buf.h_node_topo, num_nodes);
             let cx0 = root_center.x;
             let cy0 = root_center.y;
             let cz0 = root_center.z;
-            let theta = self.theta;
 
-            h_geom
-                .par_iter_mut()
-                .zip(h_rtgt.par_iter_mut())
-                .zip(r_tgt_raw.par_iter_mut())
-                .enumerate()
-                .for_each(|(v, ((g_out, rt_out), rt_raw))| {
-                    let nd = &tree.nodes[v];
-                    *g_out = Body4 {
-                        x: T::from_f64((nd.center.x - cx0) * inv_scale),
-                        y: T::from_f64((nd.center.y - cy0) * inv_scale),
-                        z: T::from_f64((nd.center.z - cz0) * inv_scale),
-                        m: T::from_f64(nd.max_radius * inv_scale),
+            if num_nodes >= PARALLEL_THRESHOLD / 2 {
+                h_geom
+                    .par_iter_mut()
+                    .zip(h_mac_f32.par_iter_mut())
+                    .zip(h_mac.par_iter_mut())
+                    .zip(h_topo.par_iter_mut())
+                    .zip(tree.nodes.par_iter())
+                    .for_each(|((((g, mf), m), tp), nd)| {
+                        let cx = (nd.center.x - cx0) * inv_scale;
+                        let cy = (nd.center.y - cy0) * inv_scale;
+                        let cz = (nd.center.z - cz0) * inv_scale;
+                        let mr = nd.max_radius * inv_scale;
+                        *g = Body4 {
+                            x: T::from_f64(cx),
+                            y: T::from_f64(cy),
+                            z: T::from_f64(cz),
+                            m: T::from_f64(nd.half_size * inv_scale),
+                        };
+                        *mf = FmmNodeMacF32 {
+                            cx: cx as f32,
+                            cy: cy as f32,
+                            cz: cz as f32,
+                            max_radius: mr as f32,
+                        };
+                        *m = FmmNodeMac {
+                            cx,
+                            cy,
+                            cz,
+                            max_radius: mr,
+                        };
+                        *tp = FmmNodeTopo {
+                            start: nd.start as i32,
+                            end: nd.end as i32,
+                            subtree_end: nd.subtree_end as i32,
+                            depth: nd.depth as i32,
+                        };
+                    });
+            } else {
+                for ((((g, mf), m), tp), nd) in h_geom
+                    .iter_mut()
+                    .zip(h_mac_f32.iter_mut())
+                    .zip(h_mac.iter_mut())
+                    .zip(h_topo.iter_mut())
+                    .zip(tree.nodes.iter())
+                {
+                    let cx = (nd.center.x - cx0) * inv_scale;
+                    let cy = (nd.center.y - cy0) * inv_scale;
+                    let cz = (nd.center.z - cz0) * inv_scale;
+                    let mr = nd.max_radius * inv_scale;
+                    *g = Body4 {
+                        x: T::from_f64(cx),
+                        y: T::from_f64(cy),
+                        z: T::from_f64(cz),
+                        m: T::from_f64(nd.half_size * inv_scale),
                     };
-                    let rt = if nd.max_radius > 0.0 {
-                        nd.max_radius
-                    } else {
-                        let beg = lists.m2l_offsets[v] as usize;
-                        let end = lists.m2l_offsets[v + 1] as usize;
-                        if beg < end {
-                            let mut d_min = f64::INFINITY;
-                            for &src_i32 in &lists.m2l_sources[beg..end] {
-                                let d = (nd.center - tree.nodes[src_i32 as usize].center).norm();
-                                d_min = d_min.min(d);
-                            }
-                            (0.5 * theta * d_min).max(1e-30)
-                        } else {
-                            1.0
-                        }
+                    *mf = FmmNodeMacF32 {
+                        cx: cx as f32,
+                        cy: cy as f32,
+                        cz: cz as f32,
+                        max_radius: mr as f32,
                     };
-                    *rt_raw = rt;
-                    *rt_out = T::from_f64(rt * inv_scale);
-                });
+                    *m = FmmNodeMac {
+                        cx,
+                        cy,
+                        cz,
+                        max_radius: mr,
+                    };
+                    *tp = FmmNodeTopo {
+                        start: nd.start as i32,
+                        end: nd.end as i32,
+                        subtree_end: nd.subtree_end as i32,
+                        depth: nd.depth as i32,
+                    };
+                }
+            }
 
-            let h_mfull = ensure_pinned(ctx, &mut buf.h_mfull, num_nodes * nf);
-            h_mfull
-                .par_chunks_mut(nf)
-                .zip(m_full.par_chunks(nf))
-                .zip(tree.nodes.par_iter())
-                .for_each(|((dst, m_src), nd)| {
-                    let r_s = nd.max_radius;
-                    let inv_rs = if r_s > 0.0 { 1.0 / r_s } else { 0.0 };
-                    let mut row_scale = 1.0;
-                    for deg in 0..=p {
-                        let row_start = deg * deg;
-                        let row_end = (deg + 1) * (deg + 1);
-                        for idx in row_start..row_end {
-                            dst[idx] = Complex2 {
-                                re: T::from_f64(m_src[idx].re * row_scale),
-                                im: T::from_f64(m_src[idx].im * row_scale),
-                            };
-                        }
-                        row_scale *= inv_rs;
+            let h_leaves = ensure_pinned(ctx, &mut buf.h_leaves, num_leaves);
+            for (dst, &leaf_u32) in h_leaves.iter_mut().zip(tree.leaves.iter()) {
+                *dst = leaf_u32 as i32;
+            }
+
+            let h_level_nodes = ensure_pinned(ctx, &mut buf.h_level_nodes, level_internal_count);
+            let mut k = 0usize;
+            for d in 0..max_depth {
+                for &nid in &tree.levels[d] {
+                    if !tree.nodes[nid as usize].is_leaf {
+                        h_level_nodes[k] = nid as i32;
+                        k += 1;
                     }
-                });
+                }
+            }
+
+            // LPT order for M2L: deepest levels first (largest M2L lists) to minimize tail waves.
+            let h_target_order = ensure_pinned(ctx, &mut buf.h_target_order, num_nodes);
+            let mut m = 0usize;
+            for level in tree.levels.iter().rev() {
+                for &nid in level {
+                    h_target_order[m] = nid as i32;
+                    m += 1;
+                }
+            }
+
+            // LPT order for P2P: deepest dense-core leaves first, 64-particle tiles (1 tile/leaf).
+            let h_tiles = ensure_pinned(ctx, &mut buf.h_tiles, num_tiles);
+            let mut t_idx = 0usize;
+            for level in tree.levels.iter().rev() {
+                for &nid_u32 in level {
+                    let nd = &tree.nodes[nid_u32 as usize];
+                    if !nd.is_leaf {
+                        continue;
+                    }
+                    let mut pos = nd.start;
+                    while pos < nd.end {
+                        let end = (pos + 64).min(nd.end);
+                        h_tiles[t_idx] = P2pTile {
+                            start: pos as i32,
+                            end: end as i32,
+                            leaf_nid: nid_u32 as i32,
+                            _pad: 0,
+                        };
+                        t_idx += 1;
+                        pos = end;
+                    }
+                }
+            }
         }
         if let Some(t) = timings.as_deref_mut() {
             t.cpu_pre_ms = t_pre.elapsed().as_secs_f64() * 1e3;
@@ -1612,117 +1861,537 @@ impl GpuFmmSolver {
         let t_h2d = Instant::now();
         {
             let h_bodies = &buf.h_bodies.as_ref().unwrap().as_slice().unwrap()[..n];
-            ensure_upload(stream, &mut buf.d_bodies, h_bodies);
-            ensure_upload(stream, &mut buf.d_tiles, &lists.p2p_tiles);
-            ensure_upload(stream, &mut buf.d_p2p_off, &lists.p2p_offsets);
-            ensure_upload(stream, &mut buf.d_p2p_s0, &lists.p2p_src_start);
-            ensure_upload(stream, &mut buf.d_p2p_s1, &lists.p2p_src_end);
-            ensure_device_uninit(stream, &mut buf.d_out, n);
+            let h_perm = &buf.h_perm.as_ref().unwrap().as_slice().unwrap()[..n];
+            let h_geom = &buf.h_node_geom.as_ref().unwrap().as_slice().unwrap()[..num_nodes];
+            let h_mac_f32 = &buf.h_node_mac_f32.as_ref().unwrap().as_slice().unwrap()[..num_nodes];
+            let h_mac = &buf.h_node_mac.as_ref().unwrap().as_slice().unwrap()[..num_nodes];
+            let h_topo = &buf.h_node_topo.as_ref().unwrap().as_slice().unwrap()[..num_nodes];
+            let h_leaves = &buf.h_leaves.as_ref().unwrap().as_slice().unwrap()[..num_leaves];
+            let h_level_nodes =
+                &buf.h_level_nodes.as_ref().unwrap().as_slice().unwrap()[..level_internal_count];
+            let h_target_order =
+                &buf.h_target_order.as_ref().unwrap().as_slice().unwrap()[..num_nodes];
+            let h_tiles = &buf.h_tiles.as_ref().unwrap().as_slice().unwrap()[..num_tiles];
 
-            if has_m2l {
-                let h_geom = &buf.h_node_geom.as_ref().unwrap().as_slice().unwrap()[..num_nodes];
-                let h_rtgt = &buf.h_rtgt.as_ref().unwrap().as_slice().unwrap()[..num_nodes];
-                let h_mfull = &buf.h_mfull.as_ref().unwrap().as_slice().unwrap()[..num_nodes * nf];
-                ensure_upload(stream, &mut buf.d_node_geom, h_geom);
-                ensure_upload(stream, &mut buf.d_rtgt, h_rtgt);
-                ensure_upload(stream, &mut buf.d_mfull, h_mfull);
-                ensure_upload(stream, &mut buf.d_active_tgts, &lists.active_m2l_tgts);
-                ensure_upload(stream, &mut buf.d_m2l_off, &lists.m2l_offsets);
-                ensure_upload(stream, &mut buf.d_m2l_src, &lists.m2l_sources);
-                ensure_device_uninit(stream, &mut buf.d_lre, num_nodes * nc);
-                ensure_device_uninit(stream, &mut buf.d_lim, num_nodes * nc);
-            }
+            ensure_upload(stream, &mut buf.d_bodies, h_bodies);
+            ensure_upload(stream, &mut buf.d_perm, h_perm);
+            ensure_upload(stream, &mut buf.d_node_geom, h_geom);
+            ensure_upload(stream, &mut buf.d_node_mac_f32, h_mac_f32);
+            ensure_upload(stream, &mut buf.d_node_mac, h_mac);
+            ensure_upload(stream, &mut buf.d_node_topo, h_topo);
+            ensure_upload(stream, &mut buf.d_leaves, h_leaves);
+            ensure_upload(stream, &mut buf.d_level_nodes, h_level_nodes);
+            ensure_upload(stream, &mut buf.d_target_order, h_target_order);
+            ensure_upload(stream, &mut buf.d_tiles, h_tiles);
+
+            ensure_device_uninit(stream, &mut buf.d_mfull, num_nodes * nf);
+            ensure_device_uninit(stream, &mut buf.d_lhalf, num_nodes * nc);
+            ensure_device_uninit(stream, &mut buf.d_p2p_out, n);
+            ensure_device_uninit(stream, &mut buf.d_out, n);
         }
         if let Some(t) = timings.as_deref_mut() {
             stream.synchronize().unwrap();
             t.h2d_ms = t_h2d.elapsed().as_secs_f64() * 1e3;
         }
 
-        // 3a. GPU Near-Field P2P (4 warps per 32-particle leaf tile, LPT-sorted).
-        if !lists.p2p_tiles.is_empty() {
-            let p2p_cfg = LaunchConfig {
-                grid_dim: (lists.p2p_tiles.len() as u32, 1, 1),
-                block_dim: (P2P_BLOCK_SIZE, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let d_bodies = buf.d_bodies.as_ref().unwrap();
-            let d_tiles = buf.d_tiles.as_ref().unwrap();
-            let d_p2p_off = buf.d_p2p_off.as_ref().unwrap();
-            let d_p2p_s0 = buf.d_p2p_s0.as_ref().unwrap();
-            let d_p2p_s1 = buf.d_p2p_s1.as_ref().unwrap();
-            let d_out = buf.d_out.as_mut().unwrap();
+        let fk = T::fmm_kernels(&self.rt);
+        let num_nodes_i32 = i32::try_from(num_nodes).expect("node count exceeds i32::MAX");
+        let num_leaves_i32 = i32::try_from(num_leaves).expect("leaf count exceeds i32::MAX");
+        let num_tiles_i32 = i32::try_from(num_tiles).expect("tile count exceeds i32::MAX");
+        let p_i32 = p as i32;
 
-            let t_p2p = Instant::now();
-            unsafe {
-                stream
-                    .launch_builder(T::p2p_fn(&self.rt))
-                    .arg(d_bodies)
-                    .arg(d_tiles)
-                    .arg(d_p2p_off)
-                    .arg(d_p2p_s0)
-                    .arg(d_p2p_s1)
-                    .arg(d_out)
-                    .arg(&num_tiles_i32)
-                    .arg(&g_one)
-                    .arg(&eps2)
-                    .launch(p2p_cfg)
-                    .unwrap();
-            }
-            if let Some(t) = timings.as_deref_mut() {
+        // 3a. GPU Top-Down BFS Dual-Tree Traversal (DTT) + GPU Exclusive Scan + GPU CSR Scatter
+        //     + GPU Near-Field P2P (timed together in `gpu_kernel_ms`).
+        let t_p2p = Instant::now();
+        {
+            const DTT_BLOCK: u32 = 256;
+            const SCAN_BLOCK: usize = 256;
+
+            ensure_device_uninit(stream, &mut buf.d_m2l_counts, num_nodes);
+            ensure_device_uninit(stream, &mut buf.d_p2p_counts, num_nodes);
+            ensure_device_uninit(stream, &mut buf.d_m2l_offsets, num_nodes + 1);
+            ensure_device_uninit(stream, &mut buf.d_p2p_offsets, num_nodes + 1);
+            ensure_device_uninit(stream, &mut buf.d_cursor, num_nodes);
+            ensure_device_uninit(stream, &mut buf.d_counters, 3);
+            ensure_device_uninit(stream, &mut buf.d_q_a, 1024);
+            ensure_device_uninit(stream, &mut buf.d_q_b, 1024);
+            ensure_device_preserving(stream, &mut buf.d_m2l_pairs, 4096, 0);
+            ensure_device_preserving(stream, &mut buf.d_p2p_pairs, 4096, 0);
+
+            stream
+                .memset_zeros(&mut buf.d_m2l_counts.as_mut().unwrap().slice_mut(0..num_nodes))
+                .unwrap();
+            stream
+                .memset_zeros(&mut buf.d_p2p_counts.as_mut().unwrap().slice_mut(0..num_nodes))
+                .unwrap();
+            stream
+                .memcpy_htod(&[Int2 { x: 0, y: 0 }], &mut buf.d_q_a.as_mut().unwrap().slice_mut(0..1))
+                .unwrap();
+
+            let mut use_a = true;
+            let mut cur_q_len: usize = 1;
+            let mut m2l_total: usize = 0;
+            let mut p2p_total: usize = 0;
+
+            while cur_q_len > 0 {
+                // Guarantee overflow-proof capacity before launching this BFS level.
+                let next_cap = cur_q_len * 8;
+                if use_a {
+                    ensure_device_uninit(stream, &mut buf.d_q_b, next_cap);
+                } else {
+                    ensure_device_uninit(stream, &mut buf.d_q_a, next_cap);
+                }
+                ensure_device_preserving(stream, &mut buf.d_m2l_pairs, m2l_total + cur_q_len, m2l_total);
+                ensure_device_preserving(stream, &mut buf.d_p2p_pairs, p2p_total + cur_q_len, p2p_total);
+
+                {
+                    let h_cnt = ensure_pinned(ctx, &mut buf.h_counters, 3);
+                    h_cnt[0] = 0;
+                    h_cnt[1] = m2l_total as i32;
+                    h_cnt[2] = p2p_total as i32;
+                    let mut d_cnt_view = buf.d_counters.as_mut().unwrap().slice_mut(0..3);
+                    stream.memcpy_htod(h_cnt, &mut d_cnt_view).unwrap();
+                }
+
+                let cur_q_i32 = cur_q_len as i32;
+                let cfg = LaunchConfig {
+                    grid_dim: ((cur_q_len as u32).div_ceil(DTT_BLOCK), 1, 1),
+                    block_dim: (DTT_BLOCK, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let d_node_mac_f32 = buf.d_node_mac_f32.as_ref().unwrap();
+                let d_node_mac = buf.d_node_mac.as_ref().unwrap();
+                let d_node_topo = buf.d_node_topo.as_ref().unwrap();
+                let (cur_q, next_q) = if use_a {
+                    (buf.d_q_a.as_ref().unwrap(), buf.d_q_b.as_mut().unwrap())
+                } else {
+                    (buf.d_q_b.as_ref().unwrap(), buf.d_q_a.as_mut().unwrap())
+                };
+                let d_m2l_pairs = buf.d_m2l_pairs.as_mut().unwrap();
+                let d_p2p_pairs = buf.d_p2p_pairs.as_mut().unwrap();
+                let d_m2l_counts = buf.d_m2l_counts.as_mut().unwrap();
+                let d_p2p_counts = buf.d_p2p_counts.as_mut().unwrap();
+                let d_counters = buf.d_counters.as_mut().unwrap();
+
+                unsafe {
+                    stream
+                        .launch_builder(&self.rt.f_fmm_dtt_step)
+                        .arg(d_node_mac_f32)
+                        .arg(d_node_mac)
+                        .arg(d_node_topo)
+                        .arg(cur_q)
+                        .arg(&cur_q_i32)
+                        .arg(next_q)
+                        .arg(d_m2l_pairs)
+                        .arg(d_p2p_pairs)
+                        .arg(d_m2l_counts)
+                        .arg(d_p2p_counts)
+                        .arg(d_counters)
+                        .arg(&theta)
+                        .arg(&soft_guard)
+                        .arg(&root_half_norm)
+                        .launch(cfg)
+                        .unwrap();
+                }
+
+                let h_cnt = download_into_pinned(
+                    ctx,
+                    stream,
+                    buf.d_counters.as_ref().unwrap(),
+                    &mut buf.h_counters,
+                    3,
+                );
                 stream.synchronize().unwrap();
-                t.gpu_kernel_ms = t_p2p.elapsed().as_secs_f64() * 1e3;
+                cur_q_len = h_cnt[0] as usize;
+                m2l_total = h_cnt[1] as usize;
+                p2p_total = h_cnt[2] as usize;
+                use_a = !use_a;
+            }
+
+            // GPU exclusive prefix sums: `m2l_counts -> m2l_offsets`, `p2p_counts -> p2p_offsets`.
+            let num_blocks = num_nodes.div_ceil(SCAN_BLOCK);
+            let num_super = num_blocks.div_ceil(SCAN_BLOCK);
+            ensure_device_uninit(stream, &mut buf.d_scan0, num_blocks);
+            ensure_device_uninit(stream, &mut buf.d_scan1, num_blocks);
+            ensure_device_uninit(stream, &mut buf.d_scan2, num_super);
+            ensure_device_uninit(stream, &mut buf.d_scan3, num_super);
+            ensure_device_uninit(stream, &mut buf.d_scan4, 1);
+
+            let run_gpu_scan = |d_in: &CudaSlice<i32>,
+                                d_out: &mut CudaSlice<i32>,
+                                d_s0: &mut CudaSlice<i32>,
+                                d_s1: &mut CudaSlice<i32>,
+                                d_s2: &mut CudaSlice<i32>,
+                                d_s3: &mut CudaSlice<i32>,
+                                d_s4: &mut CudaSlice<i32>,
+                                total: i32| {
+                let no_sentinel = -1i32;
+                let cfg_n = LaunchConfig {
+                    grid_dim: (num_blocks as u32, 1, 1),
+                    block_dim: (SCAN_BLOCK as u32, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                if num_blocks <= 1 {
+                    unsafe {
+                        stream
+                            .launch_builder(&self.rt.f_fmm_scan_blocks)
+                            .arg(d_in)
+                            .arg(d_out)
+                            .arg(d_s0)
+                            .arg(&num_nodes_i32)
+                            .arg(&total)
+                            .launch(cfg_n)
+                            .unwrap();
+                    }
+                    return;
+                }
+                unsafe {
+                    stream
+                        .launch_builder(&self.rt.f_fmm_scan_blocks)
+                        .arg(d_in)
+                        .arg(&mut *d_out)
+                        .arg(&mut *d_s0)
+                        .arg(&num_nodes_i32)
+                        .arg(&no_sentinel)
+                        .launch(cfg_n)
+                        .unwrap();
+                }
+                let nb_i32 = num_blocks as i32;
+                let cfg_b = LaunchConfig {
+                    grid_dim: (num_super as u32, 1, 1),
+                    block_dim: (SCAN_BLOCK as u32, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    stream
+                        .launch_builder(&self.rt.f_fmm_scan_blocks)
+                        .arg(&*d_s0)
+                        .arg(&mut *d_s1)
+                        .arg(&mut *d_s2)
+                        .arg(&nb_i32)
+                        .arg(&no_sentinel)
+                        .launch(cfg_b)
+                        .unwrap();
+                }
+                if num_super > 1 {
+                    assert!(
+                        num_super <= SCAN_BLOCK,
+                        "octree exceeds GPU 3-level scan limit (16.7M nodes)"
+                    );
+                    let ns_i32 = num_super as i32;
+                    let cfg_s = LaunchConfig {
+                        grid_dim: (1, 1, 1),
+                        block_dim: (SCAN_BLOCK as u32, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    unsafe {
+                        stream
+                            .launch_builder(&self.rt.f_fmm_scan_blocks)
+                            .arg(&*d_s2)
+                            .arg(&mut *d_s3)
+                            .arg(&mut *d_s4)
+                            .arg(&ns_i32)
+                            .arg(&no_sentinel)
+                            .launch(cfg_s)
+                            .unwrap();
+                        stream
+                            .launch_builder(&self.rt.f_fmm_scan_add)
+                            .arg(&mut *d_s1)
+                            .arg(&*d_s3)
+                            .arg(&nb_i32)
+                            .arg(&no_sentinel)
+                            .launch(cfg_b)
+                            .unwrap();
+                    }
+                }
+                unsafe {
+                    stream
+                        .launch_builder(&self.rt.f_fmm_scan_add)
+                        .arg(d_out)
+                        .arg(&*d_s1)
+                        .arg(&num_nodes_i32)
+                        .arg(&total)
+                        .launch(cfg_n)
+                        .unwrap();
+                }
+            };
+
+            run_gpu_scan(
+                buf.d_m2l_counts.as_ref().unwrap(),
+                buf.d_m2l_offsets.as_mut().unwrap(),
+                buf.d_scan0.as_mut().unwrap(),
+                buf.d_scan1.as_mut().unwrap(),
+                buf.d_scan2.as_mut().unwrap(),
+                buf.d_scan3.as_mut().unwrap(),
+                buf.d_scan4.as_mut().unwrap(),
+                m2l_total as i32,
+            );
+            run_gpu_scan(
+                buf.d_p2p_counts.as_ref().unwrap(),
+                buf.d_p2p_offsets.as_mut().unwrap(),
+                buf.d_scan0.as_mut().unwrap(),
+                buf.d_scan1.as_mut().unwrap(),
+                buf.d_scan2.as_mut().unwrap(),
+                buf.d_scan3.as_mut().unwrap(),
+                buf.d_scan4.as_mut().unwrap(),
+                p2p_total as i32,
+            );
+
+            // GPU 1-pass CSR scatter for M2L & P2P lists.
+            ensure_device_uninit(stream, &mut buf.d_m2l_src, m2l_total);
+            ensure_device_uninit(stream, &mut buf.d_p2p_ranges, p2p_total);
+
+            if m2l_total > 0 {
+                stream
+                    .memcpy_dtod(
+                        &buf.d_m2l_offsets.as_ref().unwrap().slice(0..num_nodes),
+                        &mut buf.d_cursor.as_mut().unwrap().slice_mut(0..num_nodes),
+                    )
+                    .unwrap();
+                let cnt_i32 = m2l_total as i32;
+                let cfg = LaunchConfig {
+                    grid_dim: ((m2l_total as u32).div_ceil(DTT_BLOCK), 1, 1),
+                    block_dim: (DTT_BLOCK, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    stream
+                        .launch_builder(&self.rt.f_fmm_scatter_m2l_csr)
+                        .arg(buf.d_m2l_pairs.as_ref().unwrap())
+                        .arg(&cnt_i32)
+                        .arg(buf.d_cursor.as_mut().unwrap())
+                        .arg(buf.d_m2l_src.as_mut().unwrap())
+                        .launch(cfg)
+                        .unwrap();
+                }
+            }
+
+            if p2p_total > 0 {
+                stream
+                    .memcpy_dtod(
+                        &buf.d_p2p_offsets.as_ref().unwrap().slice(0..num_nodes),
+                        &mut buf.d_cursor.as_mut().unwrap().slice_mut(0..num_nodes),
+                    )
+                    .unwrap();
+                let cnt_i32 = p2p_total as i32;
+                let cfg = LaunchConfig {
+                    grid_dim: ((p2p_total as u32).div_ceil(DTT_BLOCK), 1, 1),
+                    block_dim: (DTT_BLOCK, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    stream
+                        .launch_builder(&self.rt.f_fmm_scatter_p2p_csr)
+                        .arg(buf.d_p2p_pairs.as_ref().unwrap())
+                        .arg(&cnt_i32)
+                        .arg(buf.d_node_topo.as_ref().unwrap())
+                        .arg(buf.d_cursor.as_mut().unwrap())
+                        .arg(buf.d_p2p_ranges.as_mut().unwrap())
+                        .launch(cfg)
+                        .unwrap();
+                }
+            }
+
+            // GPU Near-Field P2P (pure CSR, zero barriers inside loop, 4-warp 2-target shuffle).
+            if num_tiles > 0 {
+                let p2p_cfg = LaunchConfig {
+                    grid_dim: (num_tiles as u32, 1, 1),
+                    block_dim: (P2P_BLOCK_SIZE, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let d_bodies = buf.d_bodies.as_ref().unwrap();
+                let d_tiles = buf.d_tiles.as_ref().unwrap();
+                let d_p2p_offsets = buf.d_p2p_offsets.as_ref().unwrap();
+                let d_p2p_ranges = buf.d_p2p_ranges.as_ref().unwrap();
+                let d_p2p_out = buf.d_p2p_out.as_mut().unwrap();
+
+                unsafe {
+                    stream
+                        .launch_builder(&fk.p2p)
+                        .arg(d_bodies)
+                        .arg(d_tiles)
+                        .arg(d_p2p_offsets)
+                        .arg(d_p2p_ranges)
+                        .arg(d_p2p_out)
+                        .arg(&num_tiles_i32)
+                        .arg(&eps2)
+                        .launch(p2p_cfg)
+                        .unwrap();
+                }
             }
         }
+        if let Some(t) = timings.as_deref_mut() {
+            stream.synchronize().unwrap();
+            t.gpu_kernel_ms = t_p2p.elapsed().as_secs_f64() * 1e3;
+        }
 
-        // 3b. GPU Far-Field M2L (1 warp per active target node, zero __syncthreads__).
-        if has_m2l {
-            let num_active = lists.active_m2l_tgts.len();
-            let num_active_i32 =
-                i32::try_from(num_active).expect("active target count exceeds i32::MAX");
-            let p_i32 = p as i32;
-            let nfull = (2 * p + 1) * (2 * p + 1);
-            let smem_bytes = (M2L_WARPS_PER_BLOCK as usize) * 2 * nfull * size_of::<T>();
-            let m2l_cfg = LaunchConfig {
-                grid_dim: ((num_active as u32).div_ceil(M2L_WARPS_PER_BLOCK), 1, 1),
-                block_dim: (M2L_BLOCK_SIZE, 1, 1),
-                shared_mem_bytes: smem_bytes as u32,
-            };
-
-            let d_node_geom = buf.d_node_geom.as_ref().unwrap();
-            let d_rtgt = buf.d_rtgt.as_ref().unwrap();
-            let d_mfull = buf.d_mfull.as_ref().unwrap();
-            let d_active_tgts = buf.d_active_tgts.as_ref().unwrap();
-            let d_m2l_off = buf.d_m2l_off.as_ref().unwrap();
-            let d_m2l_src = buf.d_m2l_src.as_ref().unwrap();
-            let d_lre = buf.d_lre.as_mut().unwrap();
-            let d_lim = buf.d_lim.as_mut().unwrap();
-            let m2l_fn = if p <= 6 {
-                T::m2l_p6_fn(&self.rt)
-            } else {
-                T::m2l_p10_fn(&self.rt)
-            };
-
-            let t_m2l = Instant::now();
-            unsafe {
-                stream
-                    .launch_builder(m2l_fn)
-                    .arg(d_node_geom)
-                    .arg(d_rtgt)
-                    .arg(d_mfull)
-                    .arg(d_active_tgts)
-                    .arg(d_m2l_off)
-                    .arg(d_m2l_src)
-                    .arg(d_lre)
-                    .arg(d_lim)
-                    .arg(&num_active_i32)
-                    .arg(&p_i32)
-                    .launch(m2l_cfg)
-                    .unwrap();
+        // 3b. GPU Far-Field Pipeline: P2M -> M2M (levels) -> M2L (GPU CSR) -> L2L (levels) -> L2P + Scatter.
+        let t_far = Instant::now();
+        {
+            // (1) P2M on all leaves
+            if num_leaves > 0 {
+                let p2m_fn = if p <= 6 { &fk.p2m_p6 } else { &fk.p2m_p10 };
+                let smem = (FMM_WARPS_PER_BLOCK as usize) * 2 * nc * size_of::<T>();
+                let cfg = LaunchConfig {
+                    grid_dim: ((num_leaves as u32).div_ceil(FMM_WARPS_PER_BLOCK), 1, 1),
+                    block_dim: (FMM_WARP_BLOCK_SIZE, 1, 1),
+                    shared_mem_bytes: smem as u32,
+                };
+                let d_bodies = buf.d_bodies.as_ref().unwrap();
+                let d_node_geom = buf.d_node_geom.as_ref().unwrap();
+                let d_node_topo = buf.d_node_topo.as_ref().unwrap();
+                let d_leaves = buf.d_leaves.as_ref().unwrap();
+                let d_mfull = buf.d_mfull.as_mut().unwrap();
+                unsafe {
+                    stream
+                        .launch_builder(p2m_fn)
+                        .arg(d_bodies)
+                        .arg(d_node_geom)
+                        .arg(d_node_topo)
+                        .arg(d_leaves)
+                        .arg(d_mfull)
+                        .arg(&num_leaves_i32)
+                        .arg(&p_i32)
+                        .launch(cfg)
+                        .unwrap();
+                }
             }
-            if let Some(t) = timings.as_deref_mut() {
-                stream.synchronize().unwrap();
-                t.gpu_kernel2_ms = t_m2l.elapsed().as_secs_f64() * 1e3;
+
+            // (2) Bottom-up M2M across internal tree levels
+            if level_internal_count > 0 {
+                let m2m_fn = if p <= 6 { &fk.m2m_p6 } else { &fk.m2m_p10 };
+                let smem = (FMM_WARPS_PER_BLOCK as usize) * 2 * (nc + nf) * size_of::<T>();
+                let d_node_geom = buf.d_node_geom.as_ref().unwrap();
+                let d_node_topo = buf.d_node_topo.as_ref().unwrap();
+                let d_level_nodes = buf.d_level_nodes.as_ref().unwrap();
+                let d_mfull = buf.d_mfull.as_mut().unwrap();
+                for &(lvl_start, lvl_count) in level_ranges.iter().rev() {
+                    if lvl_count <= 0 {
+                        continue;
+                    }
+                    let cfg = LaunchConfig {
+                        grid_dim: ((lvl_count as u32).div_ceil(FMM_WARPS_PER_BLOCK), 1, 1),
+                        block_dim: (FMM_WARP_BLOCK_SIZE, 1, 1),
+                        shared_mem_bytes: smem as u32,
+                    };
+                    unsafe {
+                        stream
+                            .launch_builder(m2m_fn)
+                            .arg(d_node_geom)
+                            .arg(d_node_topo)
+                            .arg(d_level_nodes)
+                            .arg(&mut *d_mfull)
+                            .arg(&lvl_start)
+                            .arg(&lvl_count)
+                            .arg(&p_i32)
+                            .launch(cfg)
+                            .unwrap();
+                    }
+                }
             }
+
+            // (3) GPU-built CSR M2L on all nodes (zero tree traversal!)
+            {
+                let m2l_fn = if p <= 6 { &fk.m2l_p6 } else { &fk.m2l_p10 };
+                let nfull = (2 * p + 1) * (2 * p + 1);
+                let smem = (M2L_WARPS_PER_BLOCK as usize) * 2 * nfull * size_of::<T>();
+                let cfg = LaunchConfig {
+                    grid_dim: ((num_nodes as u32).div_ceil(M2L_WARPS_PER_BLOCK), 1, 1),
+                    block_dim: (M2L_BLOCK_SIZE, 1, 1),
+                    shared_mem_bytes: smem as u32,
+                };
+                let d_node_geom = buf.d_node_geom.as_ref().unwrap();
+                let d_target_order = buf.d_target_order.as_ref().unwrap();
+                let d_m2l_offsets = buf.d_m2l_offsets.as_ref().unwrap();
+                let d_m2l_src = buf.d_m2l_src.as_ref().unwrap();
+                let d_mfull = buf.d_mfull.as_ref().unwrap();
+                let d_lhalf = buf.d_lhalf.as_mut().unwrap();
+                unsafe {
+                    stream
+                        .launch_builder(m2l_fn)
+                        .arg(d_node_geom)
+                        .arg(d_target_order)
+                        .arg(d_m2l_offsets)
+                        .arg(d_m2l_src)
+                        .arg(d_mfull)
+                        .arg(d_lhalf)
+                        .arg(&num_nodes_i32)
+                        .arg(&p_i32)
+                        .launch(cfg)
+                        .unwrap();
+                }
+            }
+
+            // (4) Top-down L2L across internal tree levels
+            if level_internal_count > 0 {
+                let l2l_fn = if p <= 6 { &fk.l2l_p6 } else { &fk.l2l_p10 };
+                let smem = (FMM_WARPS_PER_BLOCK as usize) * 2 * (nc + 2 * nf) * size_of::<T>();
+                let d_node_geom = buf.d_node_geom.as_ref().unwrap();
+                let d_node_topo = buf.d_node_topo.as_ref().unwrap();
+                let d_level_nodes = buf.d_level_nodes.as_ref().unwrap();
+                let d_lhalf = buf.d_lhalf.as_mut().unwrap();
+                for &(lvl_start, lvl_count) in &level_ranges {
+                    if lvl_count <= 0 {
+                        continue;
+                    }
+                    let cfg = LaunchConfig {
+                        grid_dim: ((lvl_count as u32).div_ceil(FMM_WARPS_PER_BLOCK), 1, 1),
+                        block_dim: (FMM_WARP_BLOCK_SIZE, 1, 1),
+                        shared_mem_bytes: smem as u32,
+                    };
+                    unsafe {
+                        stream
+                            .launch_builder(l2l_fn)
+                            .arg(d_node_geom)
+                            .arg(d_node_topo)
+                            .arg(d_level_nodes)
+                            .arg(&mut *d_lhalf)
+                            .arg(&lvl_start)
+                            .arg(&lvl_count)
+                            .arg(&p_i32)
+                            .launch(cfg)
+                            .unwrap();
+                    }
+                }
+            }
+
+            // (5) Fused L2P + P2P combine + direct GPU scatter to original particle indices
+            if num_tiles > 0 {
+                let l2p_fn = if p <= 6 { &fk.l2p_p6 } else { &fk.l2p_p10 };
+                let smem = (FMM_WARPS_PER_BLOCK as usize) * 4 * nc * size_of::<T>();
+                let cfg = LaunchConfig {
+                    grid_dim: ((num_tiles as u32).div_ceil(FMM_WARPS_PER_BLOCK), 1, 1),
+                    block_dim: (FMM_WARP_BLOCK_SIZE, 1, 1),
+                    shared_mem_bytes: smem as u32,
+                };
+                let d_bodies = buf.d_bodies.as_ref().unwrap();
+                let d_node_geom = buf.d_node_geom.as_ref().unwrap();
+                let d_tiles = buf.d_tiles.as_ref().unwrap();
+                let d_lhalf = buf.d_lhalf.as_ref().unwrap();
+                let d_p2p_out = buf.d_p2p_out.as_ref().unwrap();
+                let d_perm = buf.d_perm.as_ref().unwrap();
+                let d_out = buf.d_out.as_mut().unwrap();
+                unsafe {
+                    stream
+                        .launch_builder(l2p_fn)
+                        .arg(d_bodies)
+                        .arg(d_node_geom)
+                        .arg(d_tiles)
+                        .arg(d_lhalf)
+                        .arg(d_p2p_out)
+                        .arg(d_perm)
+                        .arg(d_out)
+                        .arg(&num_tiles_i32)
+                        .arg(&p_i32)
+                        .arg(&g_one)
+                        .launch(cfg)
+                        .unwrap();
+                }
+            }
+        }
+        if let Some(t) = timings.as_deref_mut() {
+            stream.synchronize().unwrap();
+            t.gpu_kernel2_ms = t_far.elapsed().as_secs_f64() * 1e3;
         }
 
         let t_d2h = Instant::now();
@@ -1733,82 +2402,16 @@ impl GpuFmmSolver {
             &mut buf.h_out,
             n,
         );
-        let m2l_len = if has_m2l { num_nodes * nc } else { 0 };
-        if has_m2l {
-            let _ = download_into_pinned(
-                ctx,
-                stream,
-                buf.d_lre.as_ref().unwrap(),
-                &mut buf.h_lre,
-                m2l_len,
-            );
-            let _ = download_into_pinned(
-                ctx,
-                stream,
-                buf.d_lim.as_ref().unwrap(),
-                &mut buf.h_lim,
-                m2l_len,
-            );
-        }
-        // Pinned D2H is asynchronous in CUDA; wait once before CPU unpacks outputs.
         stream.synchronize().unwrap();
         if let Some(t) = timings.as_deref_mut() {
             t.d2h_ms = t_d2h.elapsed().as_secs_f64() * 1e3;
         }
 
+        // Output is already scattered to original particle indices on the GPU!
         let t_post = Instant::now();
-        let mut locals = vec![Complex::ZERO; num_nodes * nc];
-        if has_m2l {
-            let lre = &buf.h_lre.as_ref().unwrap().as_slice().unwrap()[..m2l_len];
-            let lim = &buf.h_lim.as_ref().unwrap().as_slice().unwrap()[..m2l_len];
-            locals
-                .par_chunks_mut(nc)
-                .enumerate()
-                .for_each(|(tgt, loc_slice)| {
-                    if lists.m2l_offsets[tgt] == lists.m2l_offsets[tgt + 1] {
-                        return;
-                    }
-                    let inv_r = 1.0 / r_tgt_raw[tgt];
-                    let base = tgt * nc;
-                    let mut scale_l = inv_scale;
-                    for l in 0..=p {
-                        for q in 0..=l {
-                            let h = harmonic_idx(l, q);
-                            let k = base + h;
-                            loc_slice[h] =
-                                Complex::new(lre[k].to_f64() * scale_l, lim[k].to_f64() * scale_l);
-                        }
-                        scale_l *= inv_r;
-                    }
-                });
-        }
-
         let acc_scale = params.g * inv_scale * inv_scale;
         let pot_scale = params.g * inv_scale;
-        let mut tree_forces = unpack_out4_to_force_result(h_out, acc_scale, pot_scale);
-        drop(guard);
-
-        // 4. Parallel CPU downward L2L + L2P pass accumulating far-field onto GPU P2P forces.
-        finish_downward_and_l2p(
-            tree,
-            p,
-            self.max_leaf_size,
-            params.g,
-            params.num_threads,
-            &mut locals,
-            &mut tree_forces.ax,
-            &mut tree_forces.ay,
-            &mut tree_forces.az,
-            &mut tree_forces.potential,
-        );
-
-        let res = scatter_tree_result_parallel(
-            tree,
-            &tree_forces.ax,
-            &tree_forces.ay,
-            &tree_forces.az,
-            &tree_forces.potential,
-        );
+        let res = unpack_out4_to_force_result(h_out, acc_scale, pot_scale);
         if let Some(t) = timings {
             t.cpu_post_ms = t_post.elapsed().as_secs_f64() * 1e3;
         }
@@ -1914,421 +2517,4 @@ fn compute_particles_center_scale(particles: &Particles, softening: f64) -> (Vec
     let span = (max_x - min_x).max(max_y - min_y).max(max_z - min_z);
     let scale = nearest_pow2((0.5 * span).max(softening).max(1e-30));
     (center, scale)
-}
-
-#[derive(Clone, Copy)]
-struct SendMutPtr(*mut f64);
-unsafe impl Send for SendMutPtr {}
-unsafe impl Sync for SendMutPtr {}
-
-impl SendMutPtr {
-    #[inline]
-    unsafe fn write_at(self, idx: usize, val: f64) {
-        unsafe { *self.0.add(idx) = val };
-    }
-}
-
-/// Parallel scatter from DFS tree order back to original particle indices.
-/// Safety: `tree.perm` is a bijection on `0..n`, so every index writes to a distinct slot.
-fn scatter_tree_result_parallel(
-    tree: &Octree,
-    tree_ax: &[f64],
-    tree_ay: &[f64],
-    tree_az: &[f64],
-    tree_pot: &[f64],
-) -> ForceResult {
-    let n = tree.perm.len();
-    if n < PARALLEL_THRESHOLD {
-        let mut out = ForceResult::zeros(n);
-        for tree_i in 0..n {
-            let orig_i = tree.perm[tree_i];
-            out.ax[orig_i] = tree_ax[tree_i];
-            out.ay[orig_i] = tree_ay[tree_i];
-            out.az[orig_i] = tree_az[tree_i];
-            out.potential[orig_i] = tree_pot[tree_i];
-        }
-        return out;
-    }
-
-    let mut ax = vec![0.0; n];
-    let mut ay = vec![0.0; n];
-    let mut az = vec![0.0; n];
-    let mut potential = vec![0.0; n];
-
-    let p_ax = SendMutPtr(ax.as_mut_ptr());
-    let p_ay = SendMutPtr(ay.as_mut_ptr());
-    let p_az = SendMutPtr(az.as_mut_ptr());
-    let p_pot = SendMutPtr(potential.as_mut_ptr());
-
-    tree.perm.par_iter().enumerate().for_each(|(tree_i, &orig_i)| unsafe {
-        debug_assert!(orig_i < n);
-        p_ax.write_at(orig_i, tree_ax[tree_i]);
-        p_ay.write_at(orig_i, tree_ay[tree_i]);
-        p_az.write_at(orig_i, tree_az[tree_i]);
-        p_pot.write_at(orig_i, tree_pot[tree_i]);
-    });
-
-    ForceResult {
-        ax,
-        ay,
-        az,
-        potential,
-    }
-}
-
-struct FmmCsrLists {
-    m2l_offsets: Vec<i64>,
-    m2l_sources: Vec<i32>,
-    active_m2l_tgts: Vec<i32>,
-    p2p_tiles: Vec<P2pTile>,
-    p2p_offsets: Vec<i64>,
-    p2p_src_start: Vec<i32>,
-    p2p_src_end: Vec<i32>,
-}
-
-/// Sort and merge contiguous `[s0, s1)` particle intervals (`a.1 == b.0` -> `(a.0, b.1)`).
-fn coalesce_ranges(ranges: &mut Vec<(i32, i32)>) -> usize {
-    if ranges.is_empty() {
-        return 0;
-    }
-    ranges.sort_unstable_by_key(|&(s0, _)| s0);
-    let mut write = 0usize;
-    let mut total_src = 0usize;
-    let (mut cur_s0, mut cur_s1) = ranges[0];
-    for idx in 1..ranges.len() {
-        let (s0, s1) = ranges[idx];
-        if s0 <= cur_s1 {
-            cur_s1 = cur_s1.max(s1);
-        } else {
-            total_src += (cur_s1 - cur_s0) as usize;
-            ranges[write] = (cur_s0, cur_s1);
-            write += 1;
-            cur_s0 = s0;
-            cur_s1 = s1;
-        }
-    }
-    total_src += (cur_s1 - cur_s0) as usize;
-    ranges[write] = (cur_s0, cur_s1);
-    ranges.truncate(write + 1);
-    total_src
-}
-
-fn build_fmm_csr_lists(
-    tree: &Octree,
-    theta: f64,
-    eps: f64,
-    order: usize,
-    num_threads: Option<usize>,
-) -> FmmCsrLists {
-    let num_nodes = tree.nodes.len();
-    let num_leaves = tree.leaves.len();
-    let n = tree.x.len();
-    let soft_guard = if eps > 0.0 {
-        (2.0 * order as f64).clamp(4.0, 20.0) * eps
-    } else {
-        0.0
-    };
-    const SQRT3: f64 = 1.732_050_807_568_877_2;
-
-    let mut leaf_slot = vec![-1i32; num_nodes];
-    for (slot, &node_u32) in tree.leaves.iter().enumerate() {
-        leaf_slot[node_u32 as usize] = i32::try_from(slot).expect("leaf count exceeds i32::MAX");
-    }
-
-    let mut upper_m2l: Vec<Vec<i32>> = vec![Vec::new(); num_nodes];
-    let mut task_roots = Vec::new();
-    let mut is_task_root = vec![false; num_nodes];
-    let mut task_id_of_node = vec![usize::MAX; num_nodes];
-
-    let mut m2l_offsets = Vec::with_capacity(num_nodes + 1);
-    let mut m2l_sources = Vec::new();
-    let mut active_m2l_tgts = Vec::new();
-    let mut p2p_offsets = Vec::with_capacity(num_leaves + 1);
-    let mut p2p_src_start = Vec::new();
-    let mut p2p_src_end = Vec::new();
-    let mut p2p_tiles = Vec::new();
-
-    run_in_pool(num_threads, || {
-        let n_threads = current_num_threads();
-        let target_chunk = (n / (n_threads * 8)).max(32);
-        collect_task_roots(tree, 0, target_chunk, &mut task_roots);
-
-        for (tid, &root_u32) in task_roots.iter().enumerate() {
-            let root = root_u32 as usize;
-            is_task_root[root] = true;
-            task_id_of_node[root] = tid;
-        }
-
-        let mut task_sources: Vec<Vec<u32>> = vec![Vec::new(); task_roots.len()];
-        let mut stack = Vec::with_capacity(1024);
-        stack.push((0usize, 0usize));
-
-        while let Some((src, tgt)) = stack.pop() {
-            if is_task_root[tgt] {
-                task_sources[task_id_of_node[tgt]].push(src as u32);
-                continue;
-            }
-            if fmm_mac(tree, src, tgt, theta, eps, order).is_some() {
-                upper_m2l[tgt].push(i32::try_from(src).expect("node index exceeds i32::MAX"));
-                continue;
-            }
-            let ns = &tree.nodes[src];
-            let nt = &tree.nodes[tgt];
-            let split_src = !ns.is_leaf && ns.half_size > nt.half_size;
-            if split_src {
-                for &c in &ns.children {
-                    if c != NO_CHILD {
-                        stack.push((c as usize, tgt));
-                    }
-                }
-            } else {
-                for &c in &nt.children {
-                    if c != NO_CHILD {
-                        stack.push((src, c as usize));
-                    }
-                }
-            }
-        }
-
-        struct TaskCsrLists {
-            m2l: Vec<Vec<i32>>,
-            p2p: Vec<Vec<(i32, i32)>>,
-            p2p_work: Vec<usize>,
-        }
-
-        let task_results: Vec<TaskCsrLists> = task_roots
-            .par_iter()
-            .zip(task_sources.par_iter())
-            .map(|(&root_u32, sources)| {
-                let root = root_u32 as usize;
-                let sub_end = tree.nodes[root].subtree_end;
-                let node_count = sub_end - root;
-
-                let mut leaf_base = usize::MAX;
-                let mut leaf_count = 0usize;
-                for &s in &leaf_slot[root..sub_end] {
-                    if s >= 0 {
-                        if leaf_base == usize::MAX {
-                            leaf_base = s as usize;
-                        }
-                        leaf_count += 1;
-                    }
-                }
-
-                let mut local_m2l = vec![Vec::new(); node_count];
-                let mut local_p2p = vec![Vec::new(); leaf_count];
-                let mut local_stack = Vec::with_capacity(256);
-
-                for &src_u32 in sources {
-                    local_stack.push((src_u32 as usize, root));
-                    while let Some((src, tgt)) = local_stack.pop() {
-                        if fmm_mac(tree, src, tgt, theta, eps, order).is_some() {
-                            local_m2l[tgt - root].push(
-                                i32::try_from(src).expect("node index exceeds i32::MAX"),
-                            );
-                            continue;
-                        }
-                        let ns = &tree.nodes[src];
-                        let nt = &tree.nodes[tgt];
-                        if nt.is_leaf {
-                            if ns.is_leaf {
-                                let lslot = leaf_slot[tgt] as usize - leaf_base;
-                                local_p2p[lslot].push((ns.start as i32, ns.end as i32));
-                                continue;
-                            }
-                            // Exact triangle-inequality softening short-circuit:
-                            // If every descendant center of `src` lies within `soft_guard` of `nt.center`,
-                            // no descendant can pass `fmm_mac`, so the entire subtree `[ns.start, ns.end)` is P2P.
-                            if soft_guard > 0.0 {
-                                let d = (nt.center - ns.center).norm();
-                                if d + SQRT3 * ns.half_size <= soft_guard {
-                                    let lslot = leaf_slot[tgt] as usize - leaf_base;
-                                    local_p2p[lslot].push((ns.start as i32, ns.end as i32));
-                                    continue;
-                                }
-                            }
-                        }
-                        let split_src = if ns.is_leaf {
-                            false
-                        } else if nt.is_leaf {
-                            true
-                        } else {
-                            ns.half_size > nt.half_size
-                        };
-                        if split_src {
-                            for &c in &ns.children {
-                                if c != NO_CHILD {
-                                    local_stack.push((c as usize, tgt));
-                                }
-                            }
-                        } else {
-                            for &c in &nt.children {
-                                if c != NO_CHILD {
-                                    local_stack.push((src, c as usize));
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Coalesce contiguous source particle ranges for every leaf in this task.
-                let mut p2p_work = Vec::with_capacity(leaf_count);
-                for ranges in &mut local_p2p {
-                    p2p_work.push(coalesce_ranges(ranges));
-                }
-
-                TaskCsrLists {
-                    m2l: local_m2l,
-                    p2p: local_p2p,
-                    p2p_work,
-                }
-            })
-            .collect();
-
-        // Build M2L offsets + active target list, then flatten `m2l_sources` in parallel across tasks.
-        let mut active_with_len: Vec<(i32, usize)> = Vec::with_capacity(num_nodes);
-        let mut task_m2l_byte_ranges: Vec<(usize, usize)> = vec![(0, 0); task_results.len()];
-        let mut upper_m2l_offsets: Vec<(usize, usize)> = Vec::new();
-        let mut m2l_cursor = 0usize;
-        m2l_offsets.push(0i64);
-        let mut nid = 0usize;
-        while nid < num_nodes {
-            if is_task_root[nid] {
-                let tid = task_id_of_node[nid];
-                let beg = m2l_cursor;
-                for (offset, list) in task_results[tid].m2l.iter().enumerate() {
-                    if !list.is_empty() {
-                        active_with_len.push(((nid + offset) as i32, list.len()));
-                    }
-                    m2l_cursor += list.len();
-                    m2l_offsets.push(
-                        i64::try_from(m2l_cursor).expect("M2L CSR offset exceeds i64::MAX"),
-                    );
-                }
-                task_m2l_byte_ranges[tid] = (beg, m2l_cursor);
-                nid = tree.nodes[nid].subtree_end;
-            } else {
-                let list = &upper_m2l[nid];
-                if !list.is_empty() {
-                    active_with_len.push((nid as i32, list.len()));
-                    upper_m2l_offsets.push((nid, m2l_cursor));
-                }
-                m2l_cursor += list.len();
-                m2l_offsets
-                    .push(i64::try_from(m2l_cursor).expect("M2L CSR offset exceeds i64::MAX"));
-                nid += 1;
-            }
-        }
-        m2l_sources = vec![0i32; m2l_cursor];
-        for (upper_nid, dst_off) in upper_m2l_offsets {
-            let src = &upper_m2l[upper_nid];
-            m2l_sources[dst_off..dst_off + src.len()].copy_from_slice(src);
-        }
-        {
-            let mut m2l_slices: Vec<&mut [i32]> = Vec::with_capacity(task_results.len());
-            let mut rest = &mut m2l_sources[..];
-            let mut pos = 0usize;
-            for &(beg, end) in &task_m2l_byte_ranges {
-                let skip = beg - pos;
-                let (_, after) = rest.split_at_mut(skip);
-                let (mine, rem) = after.split_at_mut(end - beg);
-                m2l_slices.push(mine);
-                rest = rem;
-                pos = end;
-            }
-            m2l_slices
-                .into_par_iter()
-                .zip(task_results.par_iter())
-                .for_each(|(dst, task)| {
-                    let mut k = 0usize;
-                    for list in &task.m2l {
-                        let len = list.len();
-                        if len > 0 {
-                            dst[k..k + len].copy_from_slice(list);
-                            k += len;
-                        }
-                    }
-                });
-        }
-        // LPT scheduling: process nodes with largest M2L lists first to eliminate SM tail stragglers.
-        active_with_len.par_sort_unstable_by(|a, b| b.1.cmp(&a.1));
-        active_m2l_tgts = active_with_len.into_iter().map(|(id, _)| id).collect();
-
-        // Build P2P offsets + tiles, then flatten `p2p_src_start`/`p2p_src_end` in parallel across tasks.
-        let mut tiles_with_work: Vec<(P2pTile, usize)> =
-            Vec::with_capacity(n.div_ceil(32) + num_leaves);
-        let mut task_p2p_lens: Vec<usize> = Vec::with_capacity(task_results.len());
-        let mut p2p_cursor = 0usize;
-        p2p_offsets.push(0i64);
-        let mut global_leaf = 0usize;
-        for task in &task_results {
-            let beg = p2p_cursor;
-            for (list, &work) in task.p2p.iter().zip(task.p2p_work.iter()) {
-                p2p_cursor += list.len();
-                p2p_offsets
-                    .push(i64::try_from(p2p_cursor).expect("P2P CSR offset exceeds i64::MAX"));
-
-                let leaf_node = &tree.nodes[tree.leaves[global_leaf] as usize];
-                let mut pos = leaf_node.start;
-                while pos < leaf_node.end {
-                    let end = (pos + 32).min(leaf_node.end);
-                    tiles_with_work.push((
-                        P2pTile {
-                            start: pos as i32,
-                            end: end as i32,
-                            leaf: global_leaf as i32,
-                            _pad: 0,
-                        },
-                        work,
-                    ));
-                    pos = end;
-                }
-                global_leaf += 1;
-            }
-            task_p2p_lens.push(p2p_cursor - beg);
-        }
-        p2p_src_start = vec![0i32; p2p_cursor];
-        p2p_src_end = vec![0i32; p2p_cursor];
-        {
-            let mut s0_slices: Vec<&mut [i32]> = Vec::with_capacity(task_results.len());
-            let mut s1_slices: Vec<&mut [i32]> = Vec::with_capacity(task_results.len());
-            let mut r0 = &mut p2p_src_start[..];
-            let mut r1 = &mut p2p_src_end[..];
-            for &len in &task_p2p_lens {
-                let (m0, rem0) = r0.split_at_mut(len);
-                let (m1, rem1) = r1.split_at_mut(len);
-                s0_slices.push(m0);
-                s1_slices.push(m1);
-                r0 = rem0;
-                r1 = rem1;
-            }
-            s0_slices
-                .into_par_iter()
-                .zip(s1_slices.into_par_iter())
-                .zip(task_results.par_iter())
-                .for_each(|((d0, d1), task)| {
-                    let mut k = 0usize;
-                    for list in &task.p2p {
-                        for &(s0, s1) in list {
-                            d0[k] = s0;
-                            d1[k] = s1;
-                            k += 1;
-                        }
-                    }
-                });
-        }
-        // LPT scheduling: heaviest dense-core P2P tiles execute first across all SMs.
-        tiles_with_work.par_sort_unstable_by(|a, b| b.1.cmp(&a.1));
-        p2p_tiles = tiles_with_work.into_iter().map(|(tile, _)| tile).collect();
-    });
-
-    FmmCsrLists {
-        m2l_offsets,
-        m2l_sources,
-        active_m2l_tgts,
-        p2p_tiles,
-        p2p_offsets,
-        p2p_src_start,
-        p2p_src_end,
-    }
 }
