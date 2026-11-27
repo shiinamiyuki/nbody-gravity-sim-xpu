@@ -12,7 +12,10 @@ A clean, readable, high-performance 3D N-Body gravity simulator written in Rust 
   - **Direct ($O(N^2)$ 2D Split-K tiled shared-memory)**, **Barnes-Hut ($O(N \log N)$ stackless warp-coherent rope traversal)**, and **FMM ($O(N)$ fully GPU: top-down BFS DTT, GPU scan/CSR, P2M, M2M, M2L, L2L, P2P, fused L2P + scatter)**
   - **Automatic Double-FP32 (`df32`) Emulation**: queries `CU_DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO`; automatically selects ~48-bit Dekker-Knuth double-fp32 emulation on consumer GPUs (e.g. RTX 5090, 1:64 FP64) and native `fp64` on datacenter GPUs (A100/H100/B200), plus explicit `fp64` / `df32` / `fp32` modes
 - **Symplectic Time Integration**: Velocity Verlet (Leapfrog) with energy & momentum diagnostics
-- **Custom Python/NumPy Scenes & Seamless Trajectory Resume**: load arbitrary initial conditions directly from NumPy `.npy` (`(N, 7)` float64/float32 `[x, y, z, vx, vy, vz, mass]`) or `.csv` files; auto-saved `.nbody.ckpt` full-precision checkpoints let you resume and append to any `.nbody` trajectory bit-exactly
+- **Custom Python/NumPy Scenes, Adaptive Checkpoints & Compressed Export**:
+  - Load arbitrary initial conditions directly from NumPy `.npy` (`(N, 7)` float64/float32 `[x, y, z, vx, vy, vz, mass]`) or `.csv`
+  - Auto-saved `.nbody.ckpt` for bit-exact single-trajectory `resume`, plus `--archive <dir>` for sparse physics-adaptive multi-checkpoint archiving (`index.csv` + `ckpt_*.ckpt`) and on-demand `replay` of any `[t_start, t_end]` window
+  - Quantized + compressed `NBOD v3` trajectories (`--compress`: 16-bit `asinh` quantization + GOP time-scaled 2nd-order delta + BP64 bit-packing, typically 5x–12x smaller) with optional `--adaptive-frames` and `--viz-particles` subsampling — natively decoded on-demand in [web/index.html](web/index.html)
 - **Accuracy Regression Suite**: CPU + CUDA regression tests verifying FMM kernel identities, exponential convergence in order $p$, Barnes-Hut convergence in $\theta$, `fp64` vs `df32` vs `fp32` accuracy hierarchy, Kepler/Figure-8 conservation, and binary export format
 - **WebGL2 HTML Visualizer** ([web/index.html](web/index.html)) + built-in SSH-friendly remote `.nbody` file server (`serve`)
 
@@ -78,4 +81,27 @@ cargo run --release --features cuda -- resume gpu-bh sim.nbody --steps 600 --dt 
 # Optional: branch into a new .nbody file or export final state back to NumPy .npy
 cargo run --release --features cuda -- resume gpu-bh sim.nbody --steps 600 --dt 0.02 \
   --output sim_part2.nbody --save-npy final_state.npy
+```
+
+## Large-Scale Adaptive Checkpoint Archive & Compressed Replay (`NBOD v3`)
+
+For 500k–5M+ particle simulations, avoid writing multi-GB raw trajectories during integration. Save sparse physics-adaptive full-precision checkpoints (`--archive`), then replay any time window on demand into a compact quantized + compressed `NBOD v3` file (natively played with on-demand GOP decoding and time-paced playback in `web/index.html`):
+
+```bash
+# 1. Run with adaptive checkpoint archive (saves ckpt_*.ckpt + index.csv only at key dynamical states)
+cargo run --release --features cuda -- run gpu-bh \
+  --scene my_scene.npy --steps 2000 --dt 0.02 --softening 0.05 \
+  --archive run_1m --ckpt-min-steps 20 --ckpt-max-steps 200 --ckpt-disp 0.15
+
+# 2. Resume the archive anytime for more steps
+cargo run --release --features cuda -- resume gpu-bh run_1m --steps 1000 --dt 0.02
+
+# 3. Replay an interesting window [t=6..14] and export compressed NBOD v3 (with optional subsampling & adaptive frames)
+cargo run --release --features cuda -- replay gpu-bh run_1m \
+  --t-start 6.0 --t-end 14.0 --stride 1 --viz-particles 200000 \
+  --output collision_zoom.nbody
+
+# Direct compressed export during `run` also works via --compress (plus optional --adaptive-frames):
+cargo run --release --features cuda -- run gpu-bh \
+  --scene collide --n 100000 --steps 1200 --dt 0.02 --stride 2 --compress -o collide_v3.nbody
 ```

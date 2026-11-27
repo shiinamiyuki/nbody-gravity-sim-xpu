@@ -529,6 +529,7 @@
         <button id="btn-interp" class="active">GPU Interp</button>
         <button id="btn-grid" class="active">Axes &amp; Grid</button>
         <button id="btn-orbit">Auto Orbit</button>
+        <button id="btn-time-paced" style="grid-column: span 2;" title="Advance at constant simulation time (essential for adaptive keyframes)">Time-Paced Playback</button>
       </div>
 
       <div class="hint-box">
@@ -567,7 +568,7 @@
   <div id="drop-overlay">
     <div class="drop-card">
       <h2>Drop .nbody Trajectory</h2>
-      <p>Supports NBOD v1 &amp; v2 binary files exported by nbody-gravity-sim</p>
+      <p>Supports NBOD v1, v2 &amp; compressed v3 binary files exported by nbody-gravity-sim</p>
     </div>
   </div>
 
@@ -617,8 +618,214 @@
   }
 
   // ===========================================================================
-  // 2. Binary NBOD v1 / v2 Parser (Zero-Copy Float32Array Views)
+  // 2. Binary NBOD v1 / v2 / v3 (Compressed) Parser & On-Demand GOP Decoder
   // ===========================================================================
+  function bp64Decode(bytes, cursorObj, count, out) {
+    let i = 0;
+    let pos = cursorObj.pos;
+    while (i < count) {
+      const len = Math.min(64, count - i);
+      const bits = bytes[pos++];
+      if (bits === 0) {
+        out.fill(0, i, i + len);
+      } else if (bits === 16) {
+        for (let j = 0; j < len; j++) {
+          out[i + j] = bytes[pos] | (bytes[pos + 1] << 8);
+          pos += 2;
+        }
+      } else {
+        const need = (len * bits + 7) >> 3;
+        const endPos = pos + need;
+        const mask = (1 << bits) - 1;
+        let acc = 0;
+        let accBits = 0;
+        for (let j = 0; j < len; j++) {
+          while (accBits < bits) {
+            acc |= bytes[pos++] << accBits;
+            accBits += 8;
+          }
+          out[i + j] = acc & mask;
+          acc >>>= bits;
+          accBits -= bits;
+        }
+        pos = endPos;
+      }
+      i += len;
+    }
+    cursorObj.pos = pos;
+  }
+
+  function parseNbodyV3(buffer, dv, nParticles, headerFrames, label) {
+    const bytes = new Uint8Array(buffer);
+    const totalLen = buffer.byteLength;
+    const frameOffsets = [];
+    const frameFlags = [];
+    const frameRatios = [];
+    const framePayloads = [];
+    const gopStarts = [];
+    const timesArr = [];
+    const kinArr = [];
+    const potArr = [];
+    const totArr = [];
+
+    let off = 24;
+    let currentGop = 0;
+    const maxFrames = headerFrames > 0 ? headerFrames : Infinity;
+    while (frameOffsets.length < maxFrames && off + 48 <= totalLen) {
+      const payloadLen = Number(dv.getBigUint64(off + 40, true));
+      if (off + 48 + payloadLen > totalLen) break;
+      const flags = dv.getUint32(off + 32, true);
+      if ((flags & 1) !== 0) {
+        currentGop = frameOffsets.length;
+      }
+      timesArr.push(dv.getFloat64(off, true));
+      kinArr.push(dv.getFloat64(off + 8, true));
+      potArr.push(dv.getFloat64(off + 16, true));
+      totArr.push(dv.getFloat64(off + 24, true));
+      frameOffsets.push(off + 48);
+      frameFlags.push(flags);
+      frameRatios.push(dv.getInt32(off + 36, true));
+      framePayloads.push(payloadLen);
+      gopStarts.push(currentGop);
+      off += 48 + payloadLen;
+    }
+
+    const nFrames = frameOffsets.length;
+    if (nFrames <= 0 || nParticles <= 0) {
+      throw new Error("Compressed NBOD v3 trajectory contains zero frames or particles.");
+    }
+
+    const times = Float64Array.from(timesArr);
+    const kinetic = Float64Array.from(kinArr);
+    const potential = Float64Array.from(potArr);
+    const total = Float64Array.from(totArr);
+
+    // Reusable GOP decoder state + small LRU cache of decoded Float32Array frames (O(N) RAM).
+    const qPrev2 = [new Uint16Array(nParticles), new Uint16Array(nParticles), new Uint16Array(nParticles), new Uint16Array(nParticles)];
+    const qPrev1 = [new Uint16Array(nParticles), new Uint16Array(nParticles), new Uint16Array(nParticles), new Uint16Array(nParticles)];
+    const qCurr  = [new Uint16Array(nParticles), new Uint16Array(nParticles), new Uint16Array(nParticles), new Uint16Array(nParticles)];
+    const residual = new Uint16Array(nParticles);
+    let activeQuant = null;
+    let decodedIdx = -1;
+    const cache = new Map();
+    const CACHE_LIMIT = 8;
+
+    function decodeStep(f) {
+      const pOff = frameOffsets[f];
+      const isKey = (frameFlags[f] & 1) !== 0;
+      const cursor = { pos: pOff };
+      if (isKey) {
+        activeQuant = {
+          cx: dv.getFloat32(pOff, true),
+          cy: dv.getFloat32(pOff + 4, true),
+          cz: dv.getFloat32(pOff + 8, true),
+          posScale: dv.getFloat32(pOff + 12, true),
+          posUmax: dv.getFloat32(pOff + 16, true),
+          velScale: dv.getFloat32(pOff + 20, true),
+          velUmax: dv.getFloat32(pOff + 24, true),
+        };
+        cursor.pos = pOff + 32;
+        for (let ch = 0; ch < 4; ch++) {
+          bp64Decode(bytes, cursor, nParticles, qCurr[ch]);
+        }
+      } else {
+        const ratio = frameRatios[f];
+        for (let ch = 0; ch < 4; ch++) {
+          bp64Decode(bytes, cursor, nParticles, residual);
+          const p2 = qPrev2[ch];
+          const p1 = qPrev1[ch];
+          const dst = qCurr[ch];
+          if (ratio === 0) {
+            for (let j = 0; j < nParticles; j++) {
+              const z = residual[j];
+              const diff = (z >>> 1) ^ -(z & 1);
+              dst[j] = (p1[j] + diff) & 0xFFFF;
+            }
+          } else {
+            for (let j = 0; j < nParticles; j++) {
+              const a = p1[j];
+              let pred = a + Math.floor((ratio * (a - p2[j]) + 32768) / 65536);
+              if (pred < 0) pred = 0;
+              else if (pred > 65535) pred = 65535;
+              const z = residual[j];
+              const diff = (z >>> 1) ^ -(z & 1);
+              dst[j] = (pred + diff) & 0xFFFF;
+            }
+          }
+        }
+      }
+
+      // Rotate quantized history buffers in-place.
+      for (let ch = 0; ch < 4; ch++) {
+        const tmp = qPrev2[ch];
+        qPrev2[ch] = qPrev1[ch];
+        qPrev1[ch] = qCurr[ch];
+        qCurr[ch] = tmp;
+      }
+      decodedIdx = f;
+    }
+
+    function dequantizeCurrent() {
+      const out = new Float32Array(nParticles * 4);
+      const qx = qPrev1[0], qy = qPrev1[1], qz = qPrev1[2], qs = qPrev1[3];
+      const { cx, cy, cz, posScale, posUmax, velScale, velUmax } = activeQuant;
+      const inv65535 = 1.0 / 65535.0;
+      const posK = 2.0 * posUmax * inv65535;
+      const velK = velUmax * inv65535;
+      for (let j = 0; j < nParticles; j++) {
+        const o = j * 4;
+        out[o]     = cx + posScale * Math.sinh(qx[j] * posK - posUmax);
+        out[o + 1] = cy + posScale * Math.sinh(qy[j] * posK - posUmax);
+        out[o + 2] = cz + posScale * Math.sinh(qz[j] * posK - posUmax);
+        out[o + 3] = velScale * Math.sinh(qs[j] * velK);
+      }
+      return out;
+    }
+
+    function getFrame(f) {
+      const hit = cache.get(f);
+      if (hit) {
+        cache.delete(f);
+        cache.set(f, hit);
+        return hit;
+      }
+      const gStart = gopStarts[f];
+      if (decodedIdx < gStart || decodedIdx >= f) {
+        for (let k = gStart; k <= f; k++) {
+          decodeStep(k);
+        }
+      } else {
+        for (let k = decodedIdx + 1; k <= f; k++) {
+          decodeStep(k);
+        }
+      }
+      const arr = dequantizeCurrent();
+      cache.set(f, arr);
+      if (cache.size > CACHE_LIMIT) {
+        const oldest = cache.keys().next().value;
+        cache.delete(oldest);
+      }
+      return arr;
+    }
+
+    const rawBytes = 24 + nFrames * (32 + nParticles * 16);
+    const compressionRatio = rawBytes / Math.max(1, totalLen);
+
+    return buildTrajectoryObject({
+      label,
+      isPreview: false,
+      version: 3,
+      compressionRatio,
+      nParticles,
+      nFrames,
+      times,
+      kinetic,
+      potential,
+      total,
+      getFrame,
+    });
+  }
+
   function parseNbodyBuffer(buffer, label) {
     if (buffer.byteLength < 24) {
       throw new Error("File is too small to be a valid .nbody trajectory.");
@@ -631,11 +838,15 @@
       throw new Error(`Invalid magic header '${magic}' (expected 'NBOD').`);
     }
     const version = dv.getUint32(4, true);
+    const nParticles = Number(dv.getBigUint64(8, true));
+    let nFrames = Number(dv.getBigUint64(16, true));
+
+    if (version === 3) {
+      return parseNbodyV3(buffer, dv, nParticles, nFrames, label);
+    }
     if (version !== 1 && version !== 2) {
       throw new Error(`Unsupported NBOD version ${version}.`);
     }
-    const nParticles = Number(dv.getBigUint64(8, true));
-    let nFrames = Number(dv.getBigUint64(16, true));
 
     const frameHeaderBytes = version === 2 ? 32 : 8;
     const frameBytes = frameHeaderBytes + nParticles * 16;
@@ -668,19 +879,20 @@
       label,
       isPreview: false,
       version,
+      compressionRatio: 1.0,
       nParticles,
       nFrames,
       times,
       kinetic,
       potential,
       total,
-      frames,
+      getFrame: (f) => frames[f],
     });
   }
 
   function buildTrajectoryObject(raw) {
     // Sample frame 0 (up to 4096 particles) to compute robust scale & speed percentiles.
-    const f0 = raw.frames[0];
+    const f0 = raw.getFrame(0);
     const step = Math.max(1, Math.floor(raw.nParticles / 4096));
     const radii = [];
     const vals = [];
@@ -695,10 +907,24 @@
     const p90Radius = radii[Math.floor(radii.length * 0.90)] || 2.0;
     const p95Val = vals[Math.floor(vals.length * 0.95)] || 1.0;
 
+    // Detect non-uniform (adaptive keyframe) timestamps.
+    let minDt = Infinity, maxDt = 0;
+    for (let i = 1; i < raw.nFrames; i++) {
+      const d = raw.times[i] - raw.times[i - 1];
+      if (d > 0) {
+        if (d < minDt) minDt = d;
+        if (d > maxDt) maxDt = d;
+      }
+    }
+    const isNonUniformTime = raw.nFrames > 2 && minDt < Infinity && maxDt > minDt * 1.05;
+    const tSpan = raw.nFrames > 1 ? Math.max(0, raw.times[raw.nFrames - 1] - raw.times[0]) : 0;
+
     return {
       ...raw,
       sceneRadius: Math.max(p90Radius, 0.5),
       valScale: Math.max(p95Val, 1e-4),
+      isNonUniformTime,
+      tSpan,
     };
   }
 
@@ -861,13 +1087,14 @@
       label: "Built-in live N-Body preview (452 bodies) — drop a Rust .nbody for 10k-1M+ stars",
       isPreview: true,
       version: 2,
+      compressionRatio: 1.0,
       nParticles,
       nFrames,
       times,
       kinetic,
       potential,
       total,
-      frames,
+      getFrame: (f) => frames[f],
     });
   }
 
@@ -1115,6 +1342,7 @@
     loop: true,
     fpsTarget: 30,
     gpuInterp: true,
+    timePaced: false,
     additive: true,
     showGrid: true,
     autoOrbit: false,
@@ -1167,8 +1395,16 @@
     gl.bufferData(gl.ARRAY_BUFFER, byteSize, gl.DYNAMIC_DRAW);
 
     // Update UI headers & slider range.
-    ui.badge.textContent = traj.isPreview ? "Preview" : `NBOD v${traj.version}`;
+    if (traj.isPreview) {
+      ui.badge.textContent = "Preview";
+    } else if (traj.version === 3) {
+      ui.badge.textContent = `NBOD v3 · ${traj.compressionRatio.toFixed(1)}x`;
+    } else {
+      ui.badge.textContent = `NBOD v${traj.version}`;
+    }
     ui.badge.classList.toggle("preview", traj.isPreview);
+    state.timePaced = Boolean(traj.isNonUniformTime);
+    ui.btnTimePaced.classList.toggle("active", state.timePaced);
     ui.fileLabel.textContent = traj.label;
     ui.statN.textContent = traj.nParticles.toLocaleString();
     ui.rngFrame.max = String(Math.max(0, traj.nFrames - 1));
@@ -1203,7 +1439,12 @@
     const pad = (maxV - minV) * 0.12 || 1.0;
     minV -= pad; maxV += pad;
 
-    const mapX = (i) => 14 + (i / Math.max(1, n - 1)) * (w - 28);
+    const mapX = (i) => {
+      if (state.timePaced && traj.tSpan > 0) {
+        return 14 + ((traj.times[i] - traj.times[0]) / traj.tSpan) * (w - 28);
+      }
+      return 14 + (i / Math.max(1, n - 1)) * (w - 28);
+    };
     const mapY = (v) => h - 14 - ((v - minV) / (maxV - minV)) * (h - 28);
 
     // Zero baseline if within view
@@ -1236,7 +1477,10 @@
     drawCurve(E, "#f0b429", 2.5);
 
     // Playhead cursor
-    const px = mapX(frameIdx);
+    const fi0 = Math.min(n - 1, Math.max(0, Math.floor(frameIdx)));
+    const fi1 = Math.min(n - 1, fi0 + 1);
+    const frac = frameIdx - fi0;
+    const px = mapX(fi0) + (mapX(fi1) - mapX(fi0)) * frac;
     ectx.strokeStyle = "rgba(255,255,255,0.75)";
     ectx.lineWidth = 1.5;
     ectx.beginPath();
@@ -1290,6 +1534,7 @@
     btnInterp: document.getElementById("btn-interp"),
     btnGrid: document.getElementById("btn-grid"),
     btnOrbit: document.getElementById("btn-orbit"),
+    btnTimePaced: document.getElementById("btn-time-paced"),
     btnPlay: document.getElementById("btn-play"),
     btnPrev: document.getElementById("btn-prev"),
     btnNext: document.getElementById("btn-next"),
@@ -1390,6 +1635,11 @@
   ui.btnOrbit.addEventListener("click", () => {
     state.autoOrbit = !state.autoOrbit;
     ui.btnOrbit.classList.toggle("active", state.autoOrbit);
+  });
+  ui.btnTimePaced.addEventListener("click", () => {
+    state.timePaced = !state.timePaced;
+    ui.btnTimePaced.classList.toggle("active", state.timePaced);
+    if (state.traj) drawEnergyChart(state.playhead);
   });
 
   ui.btnPlay.addEventListener("click", () => {
@@ -1522,15 +1772,44 @@
     }
 
     if (state.playing && traj.nFrames > 1) {
-      state.playhead += dt * state.fpsTarget;
       const maxF = traj.nFrames - 1;
-      if (state.playhead > maxF) {
-        if (state.loop) {
-          state.playhead = state.playhead % maxF;
-        } else {
-          state.playhead = maxF;
-          state.playing = false;
-          syncPlayButton();
+      if (state.timePaced && traj.tSpan > 0) {
+        // Advance uniformly in physical simulation time (smooth for adaptive keyframes).
+        const cur0 = Math.min(maxF, Math.max(0, Math.floor(state.playhead)));
+        const cur1 = Math.min(maxF, cur0 + 1);
+        const curT = traj.times[cur0] + (traj.times[cur1] - traj.times[cur0]) * (state.playhead - cur0);
+        const avgDt = traj.tSpan / maxF;
+        let nextT = curT + dt * state.fpsTarget * avgDt;
+        const t0 = traj.times[0];
+        const tEnd = traj.times[maxF];
+        if (nextT > tEnd) {
+          if (state.loop) {
+            nextT = t0 + ((nextT - t0) % traj.tSpan);
+          } else {
+            nextT = tEnd;
+            state.playing = false;
+            syncPlayButton();
+          }
+        }
+        // Binary search nextT in traj.times
+        let lo = 0, hi = maxF;
+        while (lo + 1 < hi) {
+          const mid = (lo + hi) >> 1;
+          if (traj.times[mid] <= nextT) lo = mid;
+          else hi = mid;
+        }
+        const span = traj.times[hi] - traj.times[lo];
+        state.playhead = span > 0 ? lo + Math.min(1, Math.max(0, (nextT - traj.times[lo]) / span)) : lo;
+      } else {
+        state.playhead += dt * state.fpsTarget;
+        if (state.playhead > maxF) {
+          if (state.loop) {
+            state.playhead = state.playhead % maxF;
+          } else {
+            state.playhead = maxF;
+            state.playing = false;
+            syncPlayButton();
+          }
         }
       }
     }
@@ -1547,14 +1826,14 @@
         state.slot0 = 1 - state.slot0;
       } else {
         gl.bindBuffer(gl.ARRAY_BUFFER, vbos[state.slot0]);
-        gl.bufferSubData(gl.ARRAY_BUFFER, 0, traj.frames[f0]);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, traj.getFrame(f0));
         state.vboFrame[state.slot0] = f0;
       }
     }
     const slot1 = 1 - state.slot0;
     if (state.vboFrame[slot1] !== f1) {
       gl.bindBuffer(gl.ARRAY_BUFFER, vbos[slot1]);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, traj.frames[f1]);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, traj.getFrame(f1));
       state.vboFrame[slot1] = f1;
     }
 

@@ -971,3 +971,230 @@ fn resume_trajectory_matches_uninterrupted_run_byte_for_byte() {
     let _ = fs::remove_file(&split_nbody);
     let _ = fs::remove_file(&ckpt_path);
 }
+
+#[test]
+fn compressed_nbody_v3_round_trip_accuracy_outliers_and_append() {
+    use nbody_gravity_sim::export::{
+        CompressedTrajectoryWriter, NBODY_VERSION_COMPRESSED, detect_nbody_version,
+        read_compressed_trajectory,
+    };
+    use std::fs;
+
+    let path = std::env::temp_dir().join(format!(
+        "nbody_v3_compress_test_{}.nbody",
+        std::process::id()
+    ));
+
+    // Plummer sphere + one extreme runaway outlier at x = 500 to verify asinh quantization.
+    let mut p0 = ic::plummer_sphere(512, 1.0, 1.0, 1.0, 777);
+    p0.push(Body::new(Vec3::new(500.0, -250.0, 100.0), Vec3::new(2.0, 0.0, 0.0), 1e-6));
+    let n = p0.len();
+
+    let params = SimParams {
+        g: 1.0,
+        softening: 0.05,
+        num_threads: Some(1),
+    };
+    let mut sim = Simulation::new(p0, params, BarnesHutSolver::new(0.5));
+
+    // Write 18 frames (with varying step gaps to test time-scaled 2nd-order prediction & GOP=8).
+    let mut expected_pos: Vec<(f64, Vec<Vec3>, Vec<f64>)> = Vec::new();
+    {
+        let mut w = CompressedTrajectoryWriter::create(&path, n, 8).unwrap();
+        let d0 = sim.diagnostics();
+        w.write_frame(&d0, &sim.particles).unwrap();
+        expected_pos.push((
+            d0.time,
+            (0..n).map(|i| sim.particles.pos(i)).collect(),
+            (0..n).map(|i| sim.particles.vel(i).norm()).collect(),
+        ));
+        for f in 1..18usize {
+            let substeps = if f % 3 == 0 { 2 } else { 1 };
+            sim.advance(substeps, 0.01);
+            let d = sim.diagnostics();
+            w.write_frame(&d, &sim.particles).unwrap();
+            expected_pos.push((
+                d.time,
+                (0..n).map(|i| sim.particles.pos(i)).collect(),
+                (0..n).map(|i| sim.particles.vel(i).norm()).collect(),
+            ));
+        }
+        assert_eq!(w.finish().unwrap(), 18);
+    }
+
+    assert_eq!(detect_nbody_version(&path).unwrap(), NBODY_VERSION_COMPRESSED);
+
+    // Append 12 more frames seamlessly using open_append.
+    {
+        let mut w = CompressedTrajectoryWriter::open_append(&path, n, 8).unwrap();
+        assert_eq!(w.frames_written(), 18);
+        for _ in 0..12 {
+            sim.step(0.01);
+            let d = sim.diagnostics();
+            w.write_frame(&d, &sim.particles).unwrap();
+            expected_pos.push((
+                d.time,
+                (0..n).map(|i| sim.particles.pos(i)).collect(),
+                (0..n).map(|i| sim.particles.vel(i).norm()).collect(),
+            ));
+        }
+        assert_eq!(w.finish().unwrap(), 30);
+    }
+
+    let compressed_bytes = fs::metadata(&path).unwrap().len();
+    let raw_v2_bytes = 24u64 + 30u64 * (32u64 + 16u64 * n as u64);
+    let ratio = raw_v2_bytes as f64 / compressed_bytes as f64;
+    assert!(
+        ratio > 3.5,
+        "expected NBOD v3 compression ratio > 3.5x, got {ratio:.2}x ({compressed_bytes} vs {raw_v2_bytes} bytes)"
+    );
+
+    let decoded = read_compressed_trajectory(&path).unwrap();
+    let _ = fs::remove_file(&path);
+    assert_eq!(decoded.len(), 30);
+    assert!(decoded[0].is_keyframe);
+    assert!(decoded[18].is_keyframe); // resumed segment starts cleanly on an I-frame
+
+    let mut max_core_err = 0.0f64;
+    let mut max_outlier_rel_err = 0.0f64;
+    for (f, frame) in decoded.iter().enumerate() {
+        let (exp_t, ref exp_p, ref exp_s) = expected_pos[f];
+        assert!((frame.time - exp_t).abs() < 1e-14);
+        for i in 0..n - 1 {
+            let dp = Vec3::new(
+                frame.xyzw[i * 4] as f64 - exp_p[i].x,
+                frame.xyzw[i * 4 + 1] as f64 - exp_p[i].y,
+                frame.xyzw[i * 4 + 2] as f64 - exp_p[i].z,
+            );
+            if exp_p[i].norm() < 5.0 {
+                max_core_err = max_core_err.max(dp.norm());
+            }
+            let ds = (frame.xyzw[i * 4 + 3] as f64 - exp_s[i]).abs();
+            assert!(ds < 0.02, "frame {f} particle {i} speed err too large: {ds}");
+        }
+        // Check extreme outlier at ~500 was faithfully preserved without clipping.
+        let oi = n - 1;
+        let dec_out = Vec3::new(
+            frame.xyzw[oi * 4] as f64,
+            frame.xyzw[oi * 4 + 1] as f64,
+            frame.xyzw[oi * 4 + 2] as f64,
+        );
+        let rel = (dec_out - exp_p[oi]).norm() / exp_p[oi].norm();
+        max_outlier_rel_err = max_outlier_rel_err.max(rel);
+    }
+
+    assert!(
+        max_core_err < 2e-3,
+        "core quantization error too large despite asinh scaling: {max_core_err:e}"
+    );
+    assert!(
+        max_outlier_rel_err < 1e-3,
+        "outlier relative quantization error too large: {max_outlier_rel_err:e}"
+    );
+}
+
+#[test]
+fn adaptive_checkpoint_archive_and_on_demand_replay_exactness() {
+    use nbody_gravity_sim::archive::CheckpointArchive;
+    use nbody_gravity_sim::export::AdaptiveTrigger;
+    use nbody_gravity_sim::scene::Checkpoint;
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("nbody_archive_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+
+    let p0 = ic::colliding_plummer_clusters(32, 1.0, 0.8, 4.0, 0.8, 0.4, 1.0, 42);
+    let params = SimParams {
+        g: 1.0,
+        softening: 0.05,
+        num_threads: Some(1),
+    };
+    let dt = 0.02;
+    let total_steps = 40usize;
+
+    // 1. Run with adaptive checkpoint archive.
+    let mut archive = CheckpointArchive::open_or_create(&dir).unwrap();
+    let mut sim = Simulation::new(p0, params, DirectSolver::new());
+    let d0 = sim.diagnostics();
+    archive
+        .record(
+            &Checkpoint {
+                particles: sim.particles.clone(),
+                time: sim.time,
+                step_count: sim.step_count,
+                g: params.g,
+                softening: params.softening,
+            },
+            &d0,
+            dt,
+            "init",
+        )
+        .unwrap();
+
+    let mut trigger = AdaptiveTrigger::new(&sim.particles, 0, d0.kinetic_energy, 5, 15, 0.08);
+    for _ in 0..total_steps {
+        sim.step(dt);
+        let k = sim.particles.kinetic_energy();
+        if let Some(reason) = trigger.should_trigger(&sim.particles, sim.step_count, k) {
+            let diag = sim.diagnostics();
+            archive
+                .record(
+                    &Checkpoint {
+                        particles: sim.particles.clone(),
+                        time: sim.time,
+                        step_count: sim.step_count,
+                        g: params.g,
+                        softening: params.softening,
+                    },
+                    &diag,
+                    dt,
+                    reason,
+                )
+                .unwrap();
+            trigger.mark_saved(&sim.particles, sim.step_count, diag.kinetic_energy);
+        }
+    }
+    let d_end = sim.diagnostics();
+    archive
+        .record(
+            &Checkpoint {
+                particles: sim.particles.clone(),
+                time: sim.time,
+                step_count: sim.step_count,
+                g: params.g,
+                softening: params.softening,
+            },
+            &d_end,
+            dt,
+            "final",
+        )
+        .unwrap();
+
+    // 2. Reopen archive from disk, seek to midpoint time, and replay to final step.
+    let reopened = CheckpointArchive::open(&dir).unwrap();
+    assert!(reopened.entries().len() >= 4);
+    let mid_entry = reopened.find_at_or_before_time(0.45).unwrap();
+    assert!(mid_entry.step > 0 && mid_entry.time <= 0.45 + 1e-12);
+
+    let ckpt = reopened.load_entry(mid_entry).unwrap();
+    let mut replay_sim = Simulation::from_state(
+        ckpt.particles,
+        SimParams {
+            g: ckpt.g,
+            softening: ckpt.softening,
+            num_threads: Some(1),
+        },
+        DirectSolver::new(),
+        ckpt.time,
+        ckpt.step_count,
+    );
+    let rem = (total_steps as u64 - replay_sim.step_count) as usize;
+    replay_sim.advance(rem, dt);
+
+    // Must match the original uninterrupted simulation bit-for-bit!
+    assert_eq!(replay_sim.step_count, sim.step_count);
+    assert_eq!(replay_sim.particles.x, sim.particles.x);
+    assert_eq!(replay_sim.particles.vx, sim.particles.vx);
+
+    let _ = fs::remove_dir_all(&dir);
+}
