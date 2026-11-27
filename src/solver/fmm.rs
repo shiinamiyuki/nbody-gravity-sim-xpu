@@ -233,7 +233,7 @@ pub fn m2m_add(
 /// `(-n <= m <= n)` storage of length `(p + 1)^2` where `(n, m)` is at `n*n + (m + n)`.
 /// If `conjugate` is true, stores `conj(C_n^m)` directly.
 #[inline]
-fn unpack_full(half: &[Complex], p: usize, conjugate: bool, out: &mut [Complex]) {
+pub(crate) fn unpack_full(half: &[Complex], p: usize, conjugate: bool, out: &mut [Complex]) {
     for n in 0..=p {
         let row_start = n * n;
         let c0 = half[harmonic_idx(n, 0)];
@@ -624,7 +624,7 @@ impl GravitySolver for FmmSolver {
 /// (and `r_src + r_tgt + 4 * eps < d`) so close pairs within the softening core are
 /// always resolved via softened P2P rather than unsoftened `1/r` M2L.
 #[inline]
-fn fmm_mac(
+pub(crate) fn fmm_mac(
     tree: &Octree,
     src: usize,
     tgt: usize,
@@ -1120,6 +1120,125 @@ fn p2p_add(
             pot_s[li] += g * pot;
         }
     }
+}
+
+/// Compute all multipole expansions (P2M + M2M) and unpacked full `(-n..=n)` multipoles
+/// for `tree` in parallel (shared by CPU and GPU FMM solvers).
+#[cfg(feature = "cuda")]
+pub(crate) fn build_multipoles_full(
+    tree: &Octree,
+    p: usize,
+    max_leaf_size: usize,
+    num_threads: Option<usize>,
+) -> Vec<Complex> {
+    let nc = num_coeffs(p);
+    let nf = (p + 1) * (p + 1);
+    let num_nodes = tree.nodes.len();
+    let n = tree.x.len();
+    let mut multipoles = vec![Complex::ZERO; num_nodes * nc];
+    let mut multipoles_full = vec![Complex::ZERO; num_nodes * nf];
+
+    run_in_pool(num_threads, || {
+        let n_threads = current_num_threads();
+        let target_chunk = (n / (n_threads * 8)).max(max_leaf_size);
+        let mut task_roots = Vec::new();
+        collect_task_roots(tree, 0, target_chunk, &mut task_roots);
+
+        let mut is_task_root = vec![false; num_nodes];
+        for &node_idx in &task_roots {
+            is_task_root[node_idx as usize] = true;
+        }
+
+        let mut m_slices = split_node_slices(&mut multipoles, tree, &task_roots, nc);
+        m_slices
+            .par_iter_mut()
+            .zip(task_roots.par_iter())
+            .for_each(|(m_slice, &root_u32)| {
+                let root = root_u32 as usize;
+                let mut scratch_reg = vec![Complex::ZERO; nc];
+                upward_subtree(tree, root, root, p, nc, m_slice, &mut scratch_reg);
+            });
+
+        let mut scratch_reg = vec![Complex::ZERO; nc];
+        upward_upper(tree, 0, &is_task_root, p, nc, &mut multipoles, &mut scratch_reg);
+
+        multipoles_full
+            .par_chunks_mut(nf)
+            .zip(multipoles.par_chunks(nc))
+            .for_each(|(dst, src)| unpack_full(src, p, false, dst));
+    });
+
+    multipoles_full
+}
+
+/// Run downward L2L + L2P from precomputed local expansions (e.g. from GPU M2L)
+/// and accumulate into tree-ordered `(tree_ax, tree_ay, tree_az, tree_pot)`.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_downward_and_l2p(
+    tree: &Octree,
+    p: usize,
+    max_leaf_size: usize,
+    g: f64,
+    num_threads: Option<usize>,
+    locals: &mut [Complex],
+    tree_ax: &mut [f64],
+    tree_ay: &mut [f64],
+    tree_az: &mut [f64],
+    tree_pot: &mut [f64],
+) {
+    let nc = num_coeffs(p);
+    let num_nodes = tree.nodes.len();
+    let n = tree.x.len();
+
+    run_in_pool(num_threads, || {
+        let n_threads = current_num_threads();
+        let target_chunk = (n / (n_threads * 8)).max(max_leaf_size);
+        let mut task_roots = Vec::new();
+        collect_task_roots(tree, 0, target_chunk, &mut task_roots);
+
+        let mut is_task_root = vec![false; num_nodes];
+        for &node_idx in &task_roots {
+            is_task_root[node_idx as usize] = true;
+        }
+
+        let mut scratch_reg = vec![Complex::ZERO; nc];
+        downward_upper(tree, 0, &is_task_root, p, nc, locals, &mut scratch_reg);
+
+        let l_slices = split_node_slices(locals, tree, &task_roots, nc);
+        let ax_slices = split_particle_slices(tree_ax, tree, &task_roots);
+        let ay_slices = split_particle_slices(tree_ay, tree, &task_roots);
+        let az_slices = split_particle_slices(tree_az, tree, &task_roots);
+        let pot_slices = split_particle_slices(tree_pot, tree, &task_roots);
+
+        l_slices
+            .into_par_iter()
+            .zip(ax_slices.into_par_iter())
+            .zip(ay_slices.into_par_iter())
+            .zip(az_slices.into_par_iter())
+            .zip(pot_slices.into_par_iter())
+            .zip(task_roots.par_iter())
+            .for_each(|(((((l_slice, ax_s), ay_s), az_s), pot_s), &root_u32)| {
+                let root = root_u32 as usize;
+                let p_base = tree.nodes[root].start;
+                let mut scratch_reg = vec![Complex::ZERO; nc];
+                downward_and_l2p_subtree(
+                    tree,
+                    root,
+                    root,
+                    p_base,
+                    p,
+                    nc,
+                    g,
+                    l_slice,
+                    ax_s,
+                    ay_s,
+                    az_s,
+                    pot_s,
+                    &mut scratch_reg,
+                );
+            });
+    });
 }
 
 /// Top-down L2L and leaf L2P inside a single disjoint subtree rooted at `base`.

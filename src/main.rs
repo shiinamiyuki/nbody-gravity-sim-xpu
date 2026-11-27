@@ -4,6 +4,10 @@ use std::time::Instant;
 use nbody_gravity_sim::export::BinaryTrajectoryWriter;
 use nbody_gravity_sim::ic;
 use nbody_gravity_sim::server;
+#[cfg(feature = "cuda")]
+use nbody_gravity_sim::{
+    CudaRuntime, GpuBarnesHutSolver, GpuDirectSolver, GpuFmmSolver, GpuPrecision,
+};
 use nbody_gravity_sim::{
     AccuracyMetrics, BarnesHutSolver, DirectSolver, FmmSolver, GravitySolver, Particles, SimParams,
     Simulation,
@@ -11,22 +15,27 @@ use nbody_gravity_sim::{
 
 fn print_usage() {
     eprintln!(
-        "Educational High-Performance N-Body Gravity Simulator (CPU)\n\
+        "Educational High-Performance N-Body Gravity Simulator (CPU + CUDA)\n\
          \n\
          Usage:\n\
            nbody-gravity-sim compare [N] [softening]\n\
-               Compare Direct, Barnes-Hut, and FMM accuracy & runtime on a Plummer sphere.\n\
-           nbody-gravity-sim run <direct|bh|fmm> [N] [steps] [dt] [output.nbody] [scene] [stride]\n\
-               Run a Leapfrog simulation and optionally export a binary .nbody trajectory.\n\
-               Scenes: plummer (default), collide, kepler, figure8\n\
-               Stride: save every K steps (default: 1)\n\
+               Compare CPU Direct, Barnes-Hut, and FMM accuracy & runtime.\n\
+           nbody-gravity-sim compare-gpu [N] [softening]   (requires --features cuda)\n\
+               Compare CUDA fp64, df32 (double-fp32), and fp32 across Direct, BH, and FMM.\n\
+           nbody-gravity-sim run <solver> [N] [steps] [dt] [output.nbody] [scene] [stride]\n\
+               Solvers: direct, bh, fmm\n\
+                        gpu-direct, gpu-bh, gpu-fmm (auto precision: df32 on GeForce, fp64 on datacenter)\n\
+                        gpu-direct-fp64, gpu-direct-df32, gpu-direct-fp32\n\
+                        gpu-bh-fp64, gpu-bh-df32, gpu-bh-fp32\n\
+                        gpu-fmm-fp64, gpu-fmm-df32, gpu-fmm-fp32\n\
+               Scenes:  plummer (default), collide, kepler, figure8\n\
+               Stride:  save every K steps (default: 1)\n\
            nbody-gravity-sim serve [port_or_addr] [root_dir]\n\
                Start HTTP server for web/index.html + remote .nbody file browser (SSH-friendly).\n\
-               Default: 127.0.0.1:8080 in current directory.\n\
          \n\
          Example:\n\
-           nbody-gravity-sim run bh 10000 1200 0.02 collide.nbody collide 4\n\
-           nbody-gravity-sim serve 8080\n"
+           cargo run --release --features cuda -- compare-gpu 50000 0.0\n\
+           cargo run --release --features cuda -- run gpu-bh 100000 600 0.02 collide_100k.nbody collide 3\n"
     );
 }
 
@@ -178,6 +187,74 @@ fn run_sim<S: GravitySolver>(
     }
 }
 
+#[cfg(feature = "cuda")]
+fn cmd_compare_gpu(n: usize, softening: f64) {
+    let rt = CudaRuntime::new(0).expect("failed to initialize CUDA runtime");
+    let info = &rt.info;
+    println!(
+        "CUDA Device {}: {} (sm_{}{}, {:.1} GB VRAM, FP32:FP64 = {}:1 -> Auto={:?})",
+        info.ordinal,
+        info.name,
+        info.compute_capability.0,
+        info.compute_capability.1,
+        info.total_mem_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        info.fp32_to_fp64_ratio,
+        info.recommended_precision
+    );
+
+    let particles = ic::plummer_sphere(n, 1.0, 1.0, 1.0, 42);
+    let params = SimParams {
+        g: 1.0,
+        softening,
+        num_threads: None,
+    };
+
+    println!(
+        "Plummer sphere N = {n}, softening = {softening} (times after 1 warmup call)"
+    );
+    println!(
+        "{:<34} {:>10} {:>12} {:>12} {:>12}",
+        "Solver", "Time (ms)", "L2 Force", "Max Force", "L2 Pot"
+    );
+    println!("{}", "-".repeat(84));
+
+    // Use GPU Direct fp64 as exact reference (verified against CPU Direct in tests).
+    let ref_solver = GpuDirectSolver::new(rt.clone(), GpuPrecision::Fp64);
+    let _ = ref_solver.compute_forces(&particles, &params); // warmup
+    let t0 = Instant::now();
+    let exact_ref = ref_solver.compute_forces(&particles, &params);
+    let ms_ref = t0.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "{:<34} {:>10.2} {:>12} {:>12} {:>12}",
+        ref_solver.name(),
+        ms_ref,
+        "0.00e0",
+        "0.00e0",
+        "0.00e0"
+    );
+
+    let bench = |label: &str, solver: &dyn GravitySolver| {
+        let _ = solver.compute_forces(&particles, &params); // warmup
+        let t0 = Instant::now();
+        let res = solver.compute_forces(&particles, &params);
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        let m = AccuracyMetrics::compute(&res, &exact_ref);
+        println!(
+            "{:<34} {:>10.2} {:>12.2e} {:>12.2e} {:>12.2e}",
+            label, ms, m.l2_force_rel, m.max_force_rel, m.l2_pot_rel
+        );
+    };
+
+    bench("CUDA Direct O(N^2) [df32]", &GpuDirectSolver::new(rt.clone(), GpuPrecision::DoubleFp32));
+    bench("CUDA Direct O(N^2) [fp32]", &GpuDirectSolver::new(rt.clone(), GpuPrecision::Fp32));
+    bench("CUDA BH (th=0.5) [fp64]", &GpuBarnesHutSolver::new(rt.clone(), 0.5, GpuPrecision::Fp64));
+    bench("CUDA BH (th=0.5) [df32]", &GpuBarnesHutSolver::new(rt.clone(), 0.5, GpuPrecision::DoubleFp32));
+    bench("CUDA BH (th=0.5) [fp32]", &GpuBarnesHutSolver::new(rt.clone(), 0.5, GpuPrecision::Fp32));
+    bench("CUDA FMM (p=6,th=0.5) [fp64]", &GpuFmmSolver::new(rt.clone(), 6, 0.5, GpuPrecision::Fp64));
+    bench("CUDA FMM (p=6,th=0.5) [df32]", &GpuFmmSolver::new(rt.clone(), 6, 0.5, GpuPrecision::DoubleFp32));
+    bench("CUDA FMM (p=6,th=0.5) [fp32]", &GpuFmmSolver::new(rt.clone(), 6, 0.5, GpuPrecision::Fp32));
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -190,6 +267,18 @@ fn main() {
             let n = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2000);
             let softening = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.0);
             cmd_compare(n, softening);
+        }
+        "compare-gpu" => {
+            #[cfg(feature = "cuda")]
+            {
+                let n = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(20000);
+                let softening = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                cmd_compare_gpu(n, softening);
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                eprintln!("CUDA feature not enabled. Rebuild with: cargo run --release --features cuda -- compare-gpu");
+            }
         }
         "run" => {
             let method = args.get(2).map(|s| s.as_str()).unwrap_or("fmm");
@@ -209,8 +298,68 @@ fn main() {
                     run_sim(BarnesHutSolver::new(0.5), scene, n, steps, dt, output, stride)
                 }
                 "fmm" => run_sim(FmmSolver::new(6, 0.5), scene, n, steps, dt, output, stride),
+                #[cfg(feature = "cuda")]
+                "gpu-direct" | "gpu-direct-auto" => {
+                    let rt = CudaRuntime::new(0).expect("CUDA init failed");
+                    run_sim(GpuDirectSolver::new(rt, GpuPrecision::Auto), scene, n, steps, dt, output, stride);
+                }
+                #[cfg(feature = "cuda")]
+                "gpu-direct-fp64" => {
+                    let rt = CudaRuntime::new(0).expect("CUDA init failed");
+                    run_sim(GpuDirectSolver::new(rt, GpuPrecision::Fp64), scene, n, steps, dt, output, stride);
+                }
+                #[cfg(feature = "cuda")]
+                "gpu-direct-df32" => {
+                    let rt = CudaRuntime::new(0).expect("CUDA init failed");
+                    run_sim(GpuDirectSolver::new(rt, GpuPrecision::DoubleFp32), scene, n, steps, dt, output, stride);
+                }
+                #[cfg(feature = "cuda")]
+                "gpu-direct-fp32" => {
+                    let rt = CudaRuntime::new(0).expect("CUDA init failed");
+                    run_sim(GpuDirectSolver::new(rt, GpuPrecision::Fp32), scene, n, steps, dt, output, stride);
+                }
+                #[cfg(feature = "cuda")]
+                "gpu-bh" | "gpu-bh-auto" => {
+                    let rt = CudaRuntime::new(0).expect("CUDA init failed");
+                    run_sim(GpuBarnesHutSolver::new(rt, 0.5, GpuPrecision::Auto), scene, n, steps, dt, output, stride);
+                }
+                #[cfg(feature = "cuda")]
+                "gpu-bh-fp64" => {
+                    let rt = CudaRuntime::new(0).expect("CUDA init failed");
+                    run_sim(GpuBarnesHutSolver::new(rt, 0.5, GpuPrecision::Fp64), scene, n, steps, dt, output, stride);
+                }
+                #[cfg(feature = "cuda")]
+                "gpu-bh-df32" => {
+                    let rt = CudaRuntime::new(0).expect("CUDA init failed");
+                    run_sim(GpuBarnesHutSolver::new(rt, 0.5, GpuPrecision::DoubleFp32), scene, n, steps, dt, output, stride);
+                }
+                #[cfg(feature = "cuda")]
+                "gpu-bh-fp32" => {
+                    let rt = CudaRuntime::new(0).expect("CUDA init failed");
+                    run_sim(GpuBarnesHutSolver::new(rt, 0.5, GpuPrecision::Fp32), scene, n, steps, dt, output, stride);
+                }
+                #[cfg(feature = "cuda")]
+                "gpu-fmm" | "gpu-fmm-auto" => {
+                    let rt = CudaRuntime::new(0).expect("CUDA init failed");
+                    run_sim(GpuFmmSolver::new(rt, 6, 0.5, GpuPrecision::Auto), scene, n, steps, dt, output, stride);
+                }
+                #[cfg(feature = "cuda")]
+                "gpu-fmm-fp64" => {
+                    let rt = CudaRuntime::new(0).expect("CUDA init failed");
+                    run_sim(GpuFmmSolver::new(rt, 6, 0.5, GpuPrecision::Fp64), scene, n, steps, dt, output, stride);
+                }
+                #[cfg(feature = "cuda")]
+                "gpu-fmm-df32" => {
+                    let rt = CudaRuntime::new(0).expect("CUDA init failed");
+                    run_sim(GpuFmmSolver::new(rt, 6, 0.5, GpuPrecision::DoubleFp32), scene, n, steps, dt, output, stride);
+                }
+                #[cfg(feature = "cuda")]
+                "gpu-fmm-fp32" => {
+                    let rt = CudaRuntime::new(0).expect("CUDA init failed");
+                    run_sim(GpuFmmSolver::new(rt, 6, 0.5, GpuPrecision::Fp32), scene, n, steps, dt, output, stride);
+                }
                 _ => {
-                    eprintln!("Unknown solver '{method}'. Expected: direct, bh, fmm");
+                    eprintln!("Unknown solver '{method}'. (For GPU solvers, build with `--features cuda`)");
                     print_usage();
                 }
             }

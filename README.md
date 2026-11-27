@@ -4,31 +4,36 @@ A clean, readable, high-performance 3D N-Body gravity simulator written in Rust 
 
 ## Features
 
-- **Multi-threaded CPU Gravity Solvers** (`#![forbid(unsafe_code)]`, SoA memory layout, shared DFS pre-order flat octree):
+- **Multi-threaded CPU Gravity Solvers** (`#![forbid(unsafe_code)]` without `cuda` feature, SoA memory layout, shared DFS pre-order flat octree):
   - **Direct ($O(N^2)$)** — exact pairwise reference solver
   - **Barnes-Hut ($O(N \log N)$)** — configurable opening angle $\theta$
   - **3D Solid-Harmonics FMM ($O(N)$)** — arbitrary expansion order $p$, adaptive dual-tree traversal (DTT), branchless unpacked `M2L`, lock-free parallel disjoint-subtree execution
+- **CUDA GPU Gravity Solvers (`--features cuda`, via `cudarc`)**:
+  - **Direct ($O(N^2)$ tiled shared-memory)**, **Barnes-Hut ($O(N \log N)$ warp-coherent traversal)**, and **FMM ($O(N)$ GPU P2P + GPU M2L)**
+  - **Automatic Double-FP32 (`df32`) Emulation**: queries `CU_DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO`; automatically selects ~48-bit Dekker-Knuth double-fp32 emulation on consumer GPUs (e.g. RTX 5090, 1:64 FP64) and native `fp64` on datacenter GPUs (A100/H100/B200), plus explicit `fp64` / `df32` / `fp32` modes
 - **Symplectic Time Integration**: Velocity Verlet (Leapfrog) with energy & momentum diagnostics
-- **Accuracy Regression Suite**: 18 tests verifying FMM kernel identities, exponential convergence in order $p$, Barnes-Hut convergence in $\theta$, Kepler/Figure-8 conservation, thread determinism, and binary export format
-- **WebGL2 HTML Visualizer** ([web/index.html](web/index.html)):
-  - Zero-copy `NBOD` v1/v2 binary trajectory streaming
-  - GPU vertex-shader frame interpolation, additive starlight glow, velocity/radial palettes
-  - Interactive orbit/pan/zoom camera, reference grid, and live $K(t)/U(t)/E(t)$ conservation chart
+- **Accuracy Regression Suite**: CPU + CUDA regression tests verifying FMM kernel identities, exponential convergence in order $p$, Barnes-Hut convergence in $\theta$, `fp64` vs `df32` vs `fp32` accuracy hierarchy, Kepler/Figure-8 conservation, and binary export format
+- **WebGL2 HTML Visualizer** ([web/index.html](web/index.html)) + built-in SSH-friendly remote `.nbody` file server (`serve`)
 
 ## Quick Start
 
 ```bash
-# Run accuracy regression tests
+# Run CPU accuracy regression tests
 cargo test --release
 
-# Compare Direct, Barnes-Hut, and FMM accuracy & runtime
+# Run CPU + CUDA GPU accuracy regression tests
+cargo test --release --features cuda
+
+# Compare CPU solvers
 cargo run --release -- compare 20000 0.0
 
-# Run a colliding disk-galaxy merger simulation and export a binary trajectory
-cargo run --release -- run bh 10000 1200 0.02 collide.nbody collide 4
+# Compare CUDA GPU solvers across fp64, df32 (double-fp32), and fp32
+cargo run --release --features cuda -- compare-gpu 50000 0.0
+
+# Run a 100,000-particle colliding disk-galaxy merger on GPU (auto df32 on GeForce)
+cargo run --release --features cuda -- run gpu-bh 100000 1200 0.02 collide_100k.nbody collide 4
 
 # Start the built-in SSH-friendly visualizer server (browse & load remote .nbody files in browser!)
 cargo run --release -- serve 8080
 # Then open http://localhost:8080 (with SSH port forwarding: ssh -L 8080:127.0.0.1:8080 <host>)
-# Or open web/index.html directly locally and drag & drop collide.nbody
 ```
