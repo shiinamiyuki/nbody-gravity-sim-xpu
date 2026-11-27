@@ -1,17 +1,19 @@
+use std::mem::size_of;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use cudarc::driver::sys::CUdevice_attribute;
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DeviceRepr, DriverError,
-    LaunchConfig, PushKernelArg, ValidAsZeroBits,
+    LaunchConfig, PinnedHostSlice, PushKernelArg, ValidAsZeroBits,
 };
 use cudarc::nvrtc::{CompileOptions, Ptx, compile_ptx_with_opts};
 use rayon::prelude::*;
 
-use crate::octree::{MAX_TRAVERSAL_STACK, NO_CHILD, Octree};
+use crate::octree::{NO_CHILD, Octree};
 use crate::parallel::{current_num_threads, run_in_pool};
 use crate::solver::fmm::{
     Complex, build_multipoles_full, collect_task_roots, finish_downward_and_l2p, fmm_mac,
@@ -20,13 +22,12 @@ use crate::solver::fmm::{
 use crate::types::{ForceResult, GravitySolver, Particles, SimParams, Vec3};
 
 const KERNEL_SRC: &str = include_str!("../../cuda/nbody_kernels.cu");
-const TILE_SIZE: u32 = 256;
-const BH_BLOCK_SIZE: u32 = 256;
-const P2P_BLOCK_SIZE: u32 = 256;
+const DIRECT_BLOCK_SIZE: u32 = 128;
+const BH_BLOCK_SIZE: u32 = 128;
+const P2P_BLOCK_SIZE: u32 = 128;
 const M2L_BLOCK_SIZE: u32 = 128;
-const PARALLEL_CONVERT_THRESHOLD: usize = 16_384;
-
-const _: () = assert!(MAX_TRAVERSAL_STACK <= 256);
+const M2L_WARPS_PER_BLOCK: u32 = 4;
+const PARALLEL_THRESHOLD: usize = 8_192;
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -38,7 +39,7 @@ pub enum GpuPrecision {
     Auto,
     /// Native IEEE-754 double precision (`double`).
     Fp64,
-    /// Double-FP32 (Dekker-Knuth double-single) ~48-bit precision using pure FP32 FMA units.
+    /// Double-FP32 (Dekker-Knuth double-single) ~46-48 bit precision using pure FP32 FMA units.
     DoubleFp32,
     /// Native single precision (`float`) for maximum speed.
     Fp32,
@@ -51,10 +52,33 @@ pub struct GpuDeviceInfo {
     pub name: String,
     pub compute_capability: (i32, i32),
     pub total_mem_bytes: usize,
+    /// Number of streaming multiprocessors (SMs) on the GPU.
+    pub sm_count: i32,
     /// Hardware FP32:FP64 throughput ratio (`2` on datacenter GPUs, `32`-`64` on GeForce).
     pub fp32_to_fp64_ratio: i32,
     /// Precision selected by `GpuPrecision::Auto`.
     pub recommended_precision: GpuPrecision,
+}
+
+/// Per-phase wall-clock breakdown (milliseconds) for profiling CUDA gravity solvers.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GpuPhaseTimings {
+    /// Octree construction time.
+    pub tree_build_ms: f64,
+    /// Host preparation: coordinate scaling, multipole upward pass, CSR list build, packing.
+    pub cpu_pre_ms: f64,
+    /// Host-to-device DMA transfers (and device buffer growth).
+    pub h2d_ms: f64,
+    /// Primary GPU kernel execution time (Direct, BH, or FMM P2P).
+    pub gpu_kernel_ms: f64,
+    /// Secondary GPU kernel execution time (FMM M2L).
+    pub gpu_kernel2_ms: f64,
+    /// Device-to-host DMA transfers.
+    pub d2h_ms: f64,
+    /// Host post-processing: downward L2L+L2P, rescaling, and scatter back to original order.
+    pub cpu_post_ms: f64,
+    /// Total end-to-end wall-clock time.
+    pub total_ms: f64,
 }
 
 /// 8-byte aligned Double-FP32 pair matching CUDA `struct __align__(8) df32 { float hi, lo; }`.
@@ -82,60 +106,195 @@ impl Df32 {
 unsafe impl DeviceRepr for Df32 {}
 unsafe impl ValidAsZeroBits for Df32 {}
 
+/// Packed 4-element particle/monopole record matching CUDA `Body4<T>` for 128-bit LDG loads.
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, Default)]
+struct Body4<T> {
+    x: T,
+    y: T,
+    z: T,
+    m: T,
+}
+
+unsafe impl<T: DeviceRepr> DeviceRepr for Body4<T> {}
+unsafe impl<T: ValidAsZeroBits> ValidAsZeroBits for Body4<T> {}
+
+/// Packed 4-element force/potential output record matching CUDA `Out4<T>`.
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, Default)]
+struct Out4<T> {
+    ax: T,
+    ay: T,
+    az: T,
+    pot: T,
+}
+
+unsafe impl<T: DeviceRepr> DeviceRepr for Out4<T> {}
+unsafe impl<T: ValidAsZeroBits> ValidAsZeroBits for Out4<T> {}
+
+/// 16-byte Barnes-Hut node metadata for fp32/df32 rope traversal (1x 128-bit load).
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, Default)]
+struct BhNodeMetaF32 {
+    start: i32,
+    end: i32,
+    subtree_end: i32,
+    size2: f32,
+}
+
+unsafe impl DeviceRepr for BhNodeMetaF32 {}
+unsafe impl ValidAsZeroBits for BhNodeMetaF32 {}
+
+/// 32-byte Barnes-Hut node metadata for fp64 rope traversal (2x 128-bit loads).
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, Default)]
+struct BhNodeMetaF64 {
+    size2: f64,
+    start: i32,
+    end: i32,
+    subtree_end: i32,
+    _pad0: i32,
+    _pad1: i32,
+    _pad2: i32,
+}
+
+unsafe impl DeviceRepr for BhNodeMetaF64 {}
+unsafe impl ValidAsZeroBits for BhNodeMetaF64 {}
+
+/// 16-byte FMM P2P work tile (up to 32 target particles from one leaf).
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, Default)]
+struct P2pTile {
+    start: i32,
+    end: i32,
+    leaf: i32,
+    _pad: i32,
+}
+
+unsafe impl DeviceRepr for P2pTile {}
+unsafe impl ValidAsZeroBits for P2pTile {}
+
+/// Packed complex coefficient matching CUDA `Complex2<T>` for single 64/128-bit loads.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct Complex2<T> {
+    re: T,
+    im: T,
+}
+
+unsafe impl<T: DeviceRepr> DeviceRepr for Complex2<T> {}
+unsafe impl<T: ValidAsZeroBits> ValidAsZeroBits for Complex2<T> {}
+
+const _: () = assert!(size_of::<Body4<f32>>() == 16);
+const _: () = assert!(size_of::<Body4<Df32>>() == 32);
+const _: () = assert!(size_of::<Body4<f64>>() == 32);
+const _: () = assert!(size_of::<Out4<f32>>() == 16);
+const _: () = assert!(size_of::<Out4<Df32>>() == 32);
+const _: () = assert!(size_of::<Out4<f64>>() == 32);
+const _: () = assert!(size_of::<Complex2<f32>>() == 8);
+const _: () = assert!(size_of::<Complex2<Df32>>() == 16);
+const _: () = assert!(size_of::<Complex2<f64>>() == 16);
+const _: () = assert!(size_of::<BhNodeMetaF32>() == 16);
+const _: () = assert!(size_of::<BhNodeMetaF64>() == 32);
+const _: () = assert!(size_of::<P2pTile>() == 16);
+
 /// Generic GPU scalar abstraction eliminating fp64 / df32 / fp32 boilerplate on the Rust side.
 trait GpuScalar: DeviceRepr + ValidAsZeroBits + Copy + Default + Send + Sync + 'static {
     type MacScalar: DeviceRepr + ValidAsZeroBits + Copy + Default + Send + Sync + 'static;
+    type BhMeta: DeviceRepr + ValidAsZeroBits + Copy + Default + Send + Sync + 'static;
 
     fn from_f64(v: f64) -> Self;
     fn to_f64(self) -> f64;
     fn mac_from_f64(v: f64) -> Self::MacScalar;
+    fn make_bh_meta(start: i32, end: i32, subtree_end: i32, size2: f64) -> Self::BhMeta;
 
     fn direct_fn(rt: &CudaRuntime) -> &CudaFunction;
+    fn direct_reduce_fn(rt: &CudaRuntime) -> &CudaFunction;
     fn bh_fn(rt: &CudaRuntime) -> &CudaFunction;
     fn p2p_fn(rt: &CudaRuntime) -> &CudaFunction;
-    fn m2l_fn(rt: &CudaRuntime) -> &CudaFunction;
+    fn m2l_p6_fn(rt: &CudaRuntime) -> &CudaFunction;
+    fn m2l_p10_fn(rt: &CudaRuntime) -> &CudaFunction;
 }
 
 impl GpuScalar for f64 {
     type MacScalar = f64;
+    type BhMeta = BhNodeMetaF64;
     #[inline]
     fn from_f64(v: f64) -> Self { v }
     #[inline]
     fn to_f64(self) -> f64 { self }
     #[inline]
     fn mac_from_f64(v: f64) -> f64 { v }
+    #[inline]
+    fn make_bh_meta(start: i32, end: i32, subtree_end: i32, size2: f64) -> BhNodeMetaF64 {
+        BhNodeMetaF64 {
+            size2,
+            start,
+            end,
+            subtree_end,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        }
+    }
     fn direct_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_direct_fp64 }
+    fn direct_reduce_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_direct_reduce_fp64 }
     fn bh_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_bh_fp64 }
     fn p2p_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_p2p_fp64 }
-    fn m2l_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_m2l_fp64 }
+    fn m2l_p6_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_m2l_p6_fp64 }
+    fn m2l_p10_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_m2l_p10_fp64 }
 }
 
 impl GpuScalar for Df32 {
     type MacScalar = f32;
+    type BhMeta = BhNodeMetaF32;
     #[inline]
     fn from_f64(v: f64) -> Self { Df32::from_f64(v) }
     #[inline]
     fn to_f64(self) -> f64 { self.to_f64() }
     #[inline]
     fn mac_from_f64(v: f64) -> f32 { v as f32 }
+    #[inline]
+    fn make_bh_meta(start: i32, end: i32, subtree_end: i32, size2: f64) -> BhNodeMetaF32 {
+        BhNodeMetaF32 {
+            start,
+            end,
+            subtree_end,
+            size2: size2 as f32,
+        }
+    }
     fn direct_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_direct_df32 }
+    fn direct_reduce_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_direct_reduce_df32 }
     fn bh_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_bh_df32 }
     fn p2p_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_p2p_df32 }
-    fn m2l_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_m2l_df32 }
+    fn m2l_p6_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_m2l_p6_df32 }
+    fn m2l_p10_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_m2l_p10_df32 }
 }
 
 impl GpuScalar for f32 {
     type MacScalar = f32;
+    type BhMeta = BhNodeMetaF32;
     #[inline]
     fn from_f64(v: f64) -> Self { v as f32 }
     #[inline]
     fn to_f64(self) -> f64 { self as f64 }
     #[inline]
     fn mac_from_f64(v: f64) -> f32 { v as f32 }
+    #[inline]
+    fn make_bh_meta(start: i32, end: i32, subtree_end: i32, size2: f64) -> BhNodeMetaF32 {
+        BhNodeMetaF32 {
+            start,
+            end,
+            subtree_end,
+            size2: size2 as f32,
+        }
+    }
     fn direct_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_direct_fp32 }
+    fn direct_reduce_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_direct_reduce_fp32 }
     fn bh_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_bh_fp32 }
     fn p2p_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_p2p_fp32 }
-    fn m2l_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_m2l_fp32 }
+    fn m2l_p6_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_m2l_p6_fp32 }
+    fn m2l_p10_fn(rt: &CudaRuntime) -> &CudaFunction { &rt.f_m2l_p10_fp32 }
 }
 
 #[inline]
@@ -143,82 +302,147 @@ fn nearest_pow2(v: f64) -> f64 {
     2.0_f64.powi(v.max(1e-30).log2().round() as i32)
 }
 
-fn convert_slice<T: GpuScalar>(src: &[f64]) -> Vec<T> {
-    if src.len() >= PARALLEL_CONVERT_THRESHOLD {
-        src.par_iter().map(|&v| T::from_f64(v)).collect()
-    } else {
-        src.iter().map(|&v| T::from_f64(v)).collect()
+/// Ensure a cached page-locked (pinned, CPU-cached) host buffer has at least `len` elements.
+fn ensure_pinned<'a, T: DeviceRepr + ValidAsZeroBits>(
+    ctx: &Arc<CudaContext>,
+    slot: &'a mut Option<PinnedHostSlice<T>>,
+    len: usize,
+) -> &'a mut [T] {
+    let cap = len.max(1);
+    let need_alloc = match slot.as_ref() {
+        Some(buf) => buf.len() < cap,
+        None => true,
+    };
+    if need_alloc {
+        // Flag 0 = standard CPU-cached pinned memory (fast for both CPU reads and PCIe DMA).
+        *slot = Some(unsafe { ctx.alloc_pinned_with_flags::<T>(cap, 0) }.unwrap());
     }
+    &mut slot.as_mut().unwrap().as_mut_slice().unwrap()[..len]
 }
 
-fn convert_shifted_scaled<T: GpuScalar>(src: &[f64], shift: f64, inv_scale: f64) -> Vec<T> {
-    if src.len() >= PARALLEL_CONVERT_THRESHOLD {
-        src.par_iter()
-            .map(|&v| T::from_f64((v - shift) * inv_scale))
-            .collect()
-    } else {
-        src.iter()
-            .map(|&v| T::from_f64((v - shift) * inv_scale))
-            .collect()
-    }
-}
-
-fn to_f64_scaled_vec<T: GpuScalar>(src: &[T], scale: f64) -> Vec<f64> {
-    if src.len() >= PARALLEL_CONVERT_THRESHOLD {
-        src.par_iter().map(|&v| v.to_f64() * scale).collect()
-    } else {
-        src.iter().map(|&v| v.to_f64() * scale).collect()
-    }
-}
-
-fn ensure_upload<T: DeviceRepr + ValidAsZeroBits>(
-    stream: &Arc<CudaStream>,
-    slot: &mut Option<CudaSlice<T>>,
-    data: &[T],
-) {
-    let len = data.len();
-    if len == 0 {
-        if slot.is_none() {
-            *slot = Some(stream.alloc_zeros::<T>(1).unwrap());
-        }
-        return;
-    }
-    if let Some(buf) = slot.as_mut()
-        && buf.len() >= len
-    {
-        let mut view = buf.slice_mut(0..len);
-        stream.memcpy_htod(data, &mut view).unwrap();
-        return;
-    }
-    *slot = Some(stream.clone_htod(data).unwrap());
-}
-
-fn ensure_zeros<T: DeviceRepr + ValidAsZeroBits>(
+/// Ensure a cached device buffer has at least `len` elements without zero-filling it.
+fn ensure_device_uninit<T: DeviceRepr>(
     stream: &Arc<CudaStream>,
     slot: &mut Option<CudaSlice<T>>,
     len: usize,
 ) {
     let cap = len.max(1);
-    if let Some(buf) = slot.as_mut()
+    if let Some(buf) = slot.as_ref()
         && buf.len() >= cap
     {
-        let mut view = buf.slice_mut(0..cap);
-        stream.memset_zeros(&mut view).unwrap();
         return;
     }
-    *slot = Some(stream.alloc_zeros::<T>(cap).unwrap());
+    *slot = Some(unsafe { stream.alloc::<T>(cap) }.unwrap());
 }
 
-fn download_vec<T: DeviceRepr + Copy + Default>(
+/// Upload `data` (ideally backed by pinned host memory) into a cached device buffer.
+fn ensure_upload<T: DeviceRepr>(
     stream: &Arc<CudaStream>,
-    buf: &CudaSlice<T>,
-    len: usize,
-) -> Vec<T> {
-    let mut out = vec![T::default(); len];
+    slot: &mut Option<CudaSlice<T>>,
+    data: &[T],
+) {
+    let len = data.len();
+    ensure_device_uninit(stream, slot, len);
     if len > 0 {
-        stream.memcpy_dtoh(&buf.slice(0..len), &mut out).unwrap();
+        let mut view = slot.as_mut().unwrap().slice_mut(0..len);
+        stream.memcpy_htod(data, &mut view).unwrap();
     }
-    out
+}
+
+/// Download `len` elements from `d_buf` into a cached pinned host slice.
+fn download_into_pinned<'a, T: DeviceRepr + ValidAsZeroBits>(
+    ctx: &Arc<CudaContext>,
+    stream: &Arc<CudaStream>,
+    d_buf: &CudaSlice<T>,
+    h_slot: &'a mut Option<PinnedHostSlice<T>>,
+    len: usize,
+) -> &'a [T] {
+    let dst = ensure_pinned(ctx, h_slot, len);
+    if len > 0 {
+        stream.memcpy_dtoh(&d_buf.slice(0..len), dst).unwrap();
+    }
+    dst
+}
+
+fn fill_bodies_shifted_scaled<T: GpuScalar>(
+    dst: &mut [Body4<T>],
+    x: &[f64],
+    y: &[f64],
+    z: &[f64],
+    m: &[f64],
+    center: Vec3,
+    inv_scale: f64,
+) {
+    let cx = center.x;
+    let cy = center.y;
+    let cz = center.z;
+    if dst.len() >= PARALLEL_THRESHOLD {
+        dst.par_iter_mut().enumerate().for_each(|(i, b)| {
+            *b = Body4 {
+                x: T::from_f64((x[i] - cx) * inv_scale),
+                y: T::from_f64((y[i] - cy) * inv_scale),
+                z: T::from_f64((z[i] - cz) * inv_scale),
+                m: T::from_f64(m[i]),
+            };
+        });
+    } else {
+        for (i, b) in dst.iter_mut().enumerate() {
+            *b = Body4 {
+                x: T::from_f64((x[i] - cx) * inv_scale),
+                y: T::from_f64((y[i] - cy) * inv_scale),
+                z: T::from_f64((z[i] - cz) * inv_scale),
+                m: T::from_f64(m[i]),
+            };
+        }
+    }
+}
+
+fn unpack_out4_to_force_result<T: GpuScalar>(
+    src: &[Out4<T>],
+    acc_scale: f64,
+    pot_scale: f64,
+) -> ForceResult {
+    let n = src.len();
+    if n >= PARALLEL_THRESHOLD {
+        let mut ax = vec![0.0; n];
+        let mut ay = vec![0.0; n];
+        let mut az = vec![0.0; n];
+        let mut potential = vec![0.0; n];
+        ax.par_iter_mut()
+            .zip(ay.par_iter_mut())
+            .zip(az.par_iter_mut())
+            .zip(potential.par_iter_mut())
+            .zip(src.par_iter())
+            .for_each(|((((ox, oy), oz), op), o)| {
+                *ox = o.ax.to_f64() * acc_scale;
+                *oy = o.ay.to_f64() * acc_scale;
+                *oz = o.az.to_f64() * acc_scale;
+                *op = o.pot.to_f64() * pot_scale;
+            });
+        ForceResult {
+            ax,
+            ay,
+            az,
+            potential,
+        }
+    } else {
+        let mut ax = Vec::with_capacity(n);
+        let mut ay = Vec::with_capacity(n);
+        let mut az = Vec::with_capacity(n);
+        let mut potential = Vec::with_capacity(n);
+        for o in src {
+            ax.push(o.ax.to_f64() * acc_scale);
+            ay.push(o.ay.to_f64() * acc_scale);
+            az.push(o.az.to_f64() * acc_scale);
+            potential.push(o.pot.to_f64() * pot_scale);
+        }
+        ForceResult {
+            ax,
+            ay,
+            az,
+            potential,
+        }
+    }
 }
 
 /// Shared CUDA context, default stream, and compiled kernel module.
@@ -231,6 +455,9 @@ pub struct CudaRuntime {
     f_direct_fp64: CudaFunction,
     f_direct_df32: CudaFunction,
     f_direct_fp32: CudaFunction,
+    f_direct_reduce_fp64: CudaFunction,
+    f_direct_reduce_df32: CudaFunction,
+    f_direct_reduce_fp32: CudaFunction,
 
     f_bh_fp64: CudaFunction,
     f_bh_df32: CudaFunction,
@@ -240,9 +467,12 @@ pub struct CudaRuntime {
     f_p2p_df32: CudaFunction,
     f_p2p_fp32: CudaFunction,
 
-    f_m2l_fp64: CudaFunction,
-    f_m2l_df32: CudaFunction,
-    f_m2l_fp32: CudaFunction,
+    f_m2l_p6_fp64: CudaFunction,
+    f_m2l_p6_df32: CudaFunction,
+    f_m2l_p6_fp32: CudaFunction,
+    f_m2l_p10_fp64: CudaFunction,
+    f_m2l_p10_df32: CudaFunction,
+    f_m2l_p10_fp32: CudaFunction,
 }
 
 impl CudaRuntime {
@@ -255,6 +485,9 @@ impl CudaRuntime {
         let name = ctx.name().unwrap_or_else(|_| format!("CUDA Device {ordinal}"));
         let compute_capability = ctx.compute_capability().unwrap_or((0, 0));
         let total_mem_bytes = ctx.total_mem().unwrap_or(0);
+        let sm_count = ctx
+            .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+            .unwrap_or(64);
         let fp32_to_fp64_ratio = ctx
             .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO)
             .unwrap_or(32);
@@ -276,15 +509,21 @@ impl CudaRuntime {
             f_direct_fp64: load("direct_fp64")?,
             f_direct_df32: load("direct_df32")?,
             f_direct_fp32: load("direct_fp32")?,
+            f_direct_reduce_fp64: load("direct_reduce_fp64")?,
+            f_direct_reduce_df32: load("direct_reduce_df32")?,
+            f_direct_reduce_fp32: load("direct_reduce_fp32")?,
             f_bh_fp64: load("barnes_hut_fp64")?,
             f_bh_df32: load("barnes_hut_df32")?,
             f_bh_fp32: load("barnes_hut_fp32")?,
             f_p2p_fp64: load("fmm_p2p_fp64")?,
             f_p2p_df32: load("fmm_p2p_df32")?,
             f_p2p_fp32: load("fmm_p2p_fp32")?,
-            f_m2l_fp64: load("fmm_m2l_fp64")?,
-            f_m2l_df32: load("fmm_m2l_df32")?,
-            f_m2l_fp32: load("fmm_m2l_fp32")?,
+            f_m2l_p6_fp64: load("fmm_m2l_p6_fp64")?,
+            f_m2l_p6_df32: load("fmm_m2l_p6_df32")?,
+            f_m2l_p6_fp32: load("fmm_m2l_p6_fp32")?,
+            f_m2l_p10_fp64: load("fmm_m2l_p10_fp64")?,
+            f_m2l_p10_df32: load("fmm_m2l_p10_df32")?,
+            f_m2l_p10_fp32: load("fmm_m2l_p10_fp32")?,
             ctx,
             stream,
             module,
@@ -293,6 +532,7 @@ impl CudaRuntime {
                 name,
                 compute_capability,
                 total_mem_bytes,
+                sm_count,
                 fp32_to_fp64_ratio,
                 recommended_precision,
             },
@@ -416,31 +656,25 @@ fn compile_and_load_module(
 }
 
 // =============================================================================
-// 1. GPU Direct O(N^2) Shared-Memory Tiled Solver
+// 1. GPU Direct O(N^2) 2D Split-K Shared-Memory Tiled Solver
 // =============================================================================
 
 struct DirectBuffers<T> {
-    d_x: Option<CudaSlice<T>>,
-    d_y: Option<CudaSlice<T>>,
-    d_z: Option<CudaSlice<T>>,
-    d_m: Option<CudaSlice<T>>,
-    d_ax: Option<CudaSlice<T>>,
-    d_ay: Option<CudaSlice<T>>,
-    d_az: Option<CudaSlice<T>>,
-    d_pot: Option<CudaSlice<T>>,
+    h_bodies: Option<PinnedHostSlice<Body4<T>>>,
+    h_out: Option<PinnedHostSlice<Out4<T>>>,
+    d_bodies: Option<CudaSlice<Body4<T>>>,
+    d_partial: Option<CudaSlice<Out4<T>>>,
+    d_out: Option<CudaSlice<Out4<T>>>,
 }
 
 impl<T> Default for DirectBuffers<T> {
     fn default() -> Self {
         Self {
-            d_x: None,
-            d_y: None,
-            d_z: None,
-            d_m: None,
-            d_ax: None,
-            d_ay: None,
-            d_az: None,
-            d_pot: None,
+            h_bodies: None,
+            h_out: None,
+            d_bodies: None,
+            d_partial: None,
+            d_out: None,
         }
     }
 }
@@ -523,82 +757,180 @@ impl GpuDirectSolver {
         self.rt.resolve_precision(self.precision)
     }
 
-    fn run_typed<T: HasDirectCache>(&self, particles: &Particles, params: &SimParams) -> ForceResult {
+    /// Evaluate forces and return a per-phase wall-clock breakdown (adds stream syncs between phases).
+    pub fn compute_forces_profiled(
+        &self,
+        particles: &Particles,
+        params: &SimParams,
+    ) -> (ForceResult, GpuPhaseTimings) {
+        let mut timings = GpuPhaseTimings::default();
+        if particles.len() <= 1 {
+            return (ForceResult::zeros(particles.len()), timings);
+        }
+        let t_all = Instant::now();
+        let res = match self.effective_precision() {
+            GpuPrecision::Fp64 => self.run_typed::<f64>(particles, params, Some(&mut timings)),
+            GpuPrecision::DoubleFp32 => {
+                self.run_typed::<Df32>(particles, params, Some(&mut timings))
+            }
+            GpuPrecision::Fp32 | GpuPrecision::Auto => {
+                self.run_typed::<f32>(particles, params, Some(&mut timings))
+            }
+        };
+        timings.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
+        (res, timings)
+    }
+
+    fn run_typed<T: HasDirectCache>(
+        &self,
+        particles: &Particles,
+        params: &SimParams,
+        mut timings: Option<&mut GpuPhaseTimings>,
+    ) -> ForceResult {
         let n = particles.len();
+        let ctx = &self.rt.ctx;
         let stream = &self.rt.stream;
 
+        let t_pre = Instant::now();
         let (center, root_scale) = compute_particles_center_scale(particles, params.softening);
         let inv_scale = 1.0 / root_scale;
-        let hx = convert_shifted_scaled::<T>(&particles.x, center.x, inv_scale);
-        let hy = convert_shifted_scaled::<T>(&particles.y, center.y, inv_scale);
-        let hz = convert_shifted_scaled::<T>(&particles.z, center.z, inv_scale);
-        let hm = convert_slice::<T>(&particles.mass);
 
         let n_i32 = i32::try_from(n).expect("particle count exceeds i32::MAX");
         let g_one = T::from_f64(1.0);
         let eps_scaled = params.softening * inv_scale;
         let eps2 = T::from_f64(eps_scaled * eps_scaled);
+
+        // 2 target particles per thread -> blocks_x = ceil(n / 256).
+        // Use wave-aligned 2D Split-K to fill 1 full wave across all SMs without a partial tail wave.
+        let blocks_x = (n as u32).div_ceil(2 * DIRECT_BLOCK_SIZE);
+        let num_tiles = (n as u32).div_ceil(DIRECT_BLOCK_SIZE);
+        let blocks_per_sm: u32 = if size_of::<T>() == 4 { 12 } else { 8 };
+        let wave_blocks = (self.rt.info.sm_count.max(1) as u32) * blocks_per_sm;
+        let split_k = if blocks_x >= wave_blocks || num_tiles < 8 {
+            1
+        } else {
+            (wave_blocks / blocks_x)
+                .max(1)
+                .min(num_tiles / 4)
+                .clamp(1, 16)
+        };
+        let split_k_i32 = split_k as i32;
+
         let cfg = LaunchConfig {
-            grid_dim: ((n as u32).div_ceil(TILE_SIZE), 1, 1),
-            block_dim: (TILE_SIZE, 1, 1),
+            grid_dim: (blocks_x, split_k, 1),
+            block_dim: (DIRECT_BLOCK_SIZE, 1, 1),
             shared_mem_bytes: 0,
         };
 
-        let (h_ax, h_ay, h_az, h_pot) = {
-            let mut guard = self.cache.lock().unwrap();
-            let buf = T::direct_buffers(&mut guard);
-            ensure_upload(stream, &mut buf.d_x, &hx);
-            ensure_upload(stream, &mut buf.d_y, &hy);
-            ensure_upload(stream, &mut buf.d_z, &hz);
-            ensure_upload(stream, &mut buf.d_m, &hm);
-            ensure_zeros(stream, &mut buf.d_ax, n);
-            ensure_zeros(stream, &mut buf.d_ay, n);
-            ensure_zeros(stream, &mut buf.d_az, n);
-            ensure_zeros(stream, &mut buf.d_pot, n);
+        let acc_scale = params.g * inv_scale * inv_scale;
+        let pot_scale = params.g * inv_scale;
 
-            let d_x = buf.d_x.as_ref().unwrap();
-            let d_y = buf.d_y.as_ref().unwrap();
-            let d_z = buf.d_z.as_ref().unwrap();
-            let d_m = buf.d_m.as_ref().unwrap();
-            let d_ax = buf.d_ax.as_mut().unwrap();
-            let d_ay = buf.d_ay.as_mut().unwrap();
-            let d_az = buf.d_az.as_mut().unwrap();
-            let d_pot = buf.d_pot.as_mut().unwrap();
+        let mut guard = self.cache.lock().unwrap();
+        let buf = T::direct_buffers(&mut guard);
 
+        {
+            let h_bodies = ensure_pinned(ctx, &mut buf.h_bodies, n);
+            fill_bodies_shifted_scaled(
+                h_bodies,
+                &particles.x,
+                &particles.y,
+                &particles.z,
+                &particles.mass,
+                center,
+                inv_scale,
+            );
+        }
+        if let Some(t) = timings.as_deref_mut() {
+            t.cpu_pre_ms = t_pre.elapsed().as_secs_f64() * 1e3;
+        }
+
+        let t_h2d = Instant::now();
+        {
+            let h_bodies = &buf.h_bodies.as_ref().unwrap().as_slice().unwrap()[..n];
+            ensure_upload(stream, &mut buf.d_bodies, h_bodies);
+            ensure_device_uninit(stream, &mut buf.d_out, n);
+            if split_k > 1 {
+                ensure_device_uninit(stream, &mut buf.d_partial, (split_k as usize) * n);
+            }
+        }
+        if let Some(t) = timings.as_deref_mut() {
+            stream.synchronize().unwrap();
+            t.h2d_ms = t_h2d.elapsed().as_secs_f64() * 1e3;
+        }
+
+        let t_kern = Instant::now();
+        if split_k == 1 {
+            let d_bodies = buf.d_bodies.as_ref().unwrap();
+            let d_out = buf.d_out.as_mut().unwrap();
             unsafe {
                 stream
                     .launch_builder(T::direct_fn(&self.rt))
-                    .arg(d_x)
-                    .arg(d_y)
-                    .arg(d_z)
-                    .arg(d_m)
-                    .arg(d_ax)
-                    .arg(d_ay)
-                    .arg(d_az)
-                    .arg(d_pot)
+                    .arg(d_bodies)
+                    .arg(d_out)
                     .arg(&n_i32)
                     .arg(&g_one)
                     .arg(&eps2)
                     .launch(cfg)
                     .unwrap();
             }
-
-            (
-                download_vec(stream, buf.d_ax.as_ref().unwrap(), n),
-                download_vec(stream, buf.d_ay.as_ref().unwrap(), n),
-                download_vec(stream, buf.d_az.as_ref().unwrap(), n),
-                download_vec(stream, buf.d_pot.as_ref().unwrap(), n),
-            )
-        };
-
-        let acc_scale = params.g * inv_scale * inv_scale;
-        let pot_scale = params.g * inv_scale;
-        ForceResult {
-            ax: to_f64_scaled_vec(&h_ax, acc_scale),
-            ay: to_f64_scaled_vec(&h_ay, acc_scale),
-            az: to_f64_scaled_vec(&h_az, acc_scale),
-            potential: to_f64_scaled_vec(&h_pot, pot_scale),
+        } else {
+            let d_bodies = buf.d_bodies.as_ref().unwrap();
+            let d_partial = buf.d_partial.as_mut().unwrap();
+            unsafe {
+                stream
+                    .launch_builder(T::direct_fn(&self.rt))
+                    .arg(d_bodies)
+                    .arg(d_partial)
+                    .arg(&n_i32)
+                    .arg(&g_one)
+                    .arg(&eps2)
+                    .launch(cfg)
+                    .unwrap();
+            }
+            let d_partial = buf.d_partial.as_ref().unwrap();
+            let d_out = buf.d_out.as_mut().unwrap();
+            let red_cfg = LaunchConfig {
+                grid_dim: ((n as u32).div_ceil(256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                stream
+                    .launch_builder(T::direct_reduce_fn(&self.rt))
+                    .arg(d_partial)
+                    .arg(d_out)
+                    .arg(&n_i32)
+                    .arg(&split_k_i32)
+                    .arg(&g_one)
+                    .launch(red_cfg)
+                    .unwrap();
+            }
         }
+        if let Some(t) = timings.as_deref_mut() {
+            stream.synchronize().unwrap();
+            t.gpu_kernel_ms = t_kern.elapsed().as_secs_f64() * 1e3;
+        }
+
+        let t_d2h = Instant::now();
+        let h_out = download_into_pinned(
+            ctx,
+            stream,
+            buf.d_out.as_ref().unwrap(),
+            &mut buf.h_out,
+            n,
+        );
+        // Pinned D2H is asynchronous in CUDA; wait once before CPU unpacks `h_out`.
+        stream.synchronize().unwrap();
+        if let Some(t) = timings.as_deref_mut() {
+            t.d2h_ms = t_d2h.elapsed().as_secs_f64() * 1e3;
+        }
+
+        let t_post = Instant::now();
+        let res = unpack_out4_to_force_result(h_out, acc_scale, pot_scale);
+        if let Some(t) = timings {
+            t.cpu_post_ms = t_post.elapsed().as_secs_f64() * 1e3;
+        }
+        res
     }
 }
 
@@ -617,57 +949,46 @@ impl GravitySolver for GpuDirectSolver {
             return ForceResult::zeros(particles.len());
         }
         match self.effective_precision() {
-            GpuPrecision::Fp64 => self.run_typed::<f64>(particles, params),
-            GpuPrecision::DoubleFp32 => self.run_typed::<Df32>(particles, params),
-            GpuPrecision::Fp32 | GpuPrecision::Auto => self.run_typed::<f32>(particles, params),
+            GpuPrecision::Fp64 => self.run_typed::<f64>(particles, params, None),
+            GpuPrecision::DoubleFp32 => self.run_typed::<Df32>(particles, params, None),
+            GpuPrecision::Fp32 | GpuPrecision::Auto => {
+                self.run_typed::<f32>(particles, params, None)
+            }
         }
     }
 }
 
 // =============================================================================
-// 2. GPU Barnes-Hut O(N log N) Warp-Coherent Octree Solver
+// 2. GPU Barnes-Hut O(N log N) Stackless DFS Rope Solver
 // =============================================================================
 
-struct BhBuffers<T, MacT> {
-    d_x: Option<CudaSlice<T>>,
-    d_y: Option<CudaSlice<T>>,
-    d_z: Option<CudaSlice<T>>,
-    d_m: Option<CudaSlice<T>>,
-    d_cx: Option<CudaSlice<T>>,
-    d_cy: Option<CudaSlice<T>>,
-    d_cz: Option<CudaSlice<T>>,
-    d_nm: Option<CudaSlice<T>>,
-    d_s2: Option<CudaSlice<MacT>>,
-    d_start: Option<CudaSlice<i32>>,
-    d_end: Option<CudaSlice<i32>>,
-    d_leaf: Option<CudaSlice<i32>>,
-    d_children: Option<CudaSlice<i32>>,
-    d_ax: Option<CudaSlice<T>>,
-    d_ay: Option<CudaSlice<T>>,
-    d_az: Option<CudaSlice<T>>,
-    d_pot: Option<CudaSlice<T>>,
+struct BhBuffers<T: GpuScalar> {
+    h_bodies: Option<PinnedHostSlice<Body4<T>>>,
+    h_node_com: Option<PinnedHostSlice<Body4<T>>>,
+    h_node_meta: Option<PinnedHostSlice<T::BhMeta>>,
+    h_perm: Option<PinnedHostSlice<i32>>,
+    h_out: Option<PinnedHostSlice<Out4<T>>>,
+
+    d_bodies: Option<CudaSlice<Body4<T>>>,
+    d_node_com: Option<CudaSlice<Body4<T>>>,
+    d_node_meta: Option<CudaSlice<T::BhMeta>>,
+    d_perm: Option<CudaSlice<i32>>,
+    d_out: Option<CudaSlice<Out4<T>>>,
 }
 
-impl<T, MacT> Default for BhBuffers<T, MacT> {
+impl<T: GpuScalar> Default for BhBuffers<T> {
     fn default() -> Self {
         Self {
-            d_x: None,
-            d_y: None,
-            d_z: None,
-            d_m: None,
-            d_cx: None,
-            d_cy: None,
-            d_cz: None,
-            d_nm: None,
-            d_s2: None,
-            d_start: None,
-            d_end: None,
-            d_leaf: None,
-            d_children: None,
-            d_ax: None,
-            d_ay: None,
-            d_az: None,
-            d_pot: None,
+            h_bodies: None,
+            h_node_com: None,
+            h_node_meta: None,
+            h_perm: None,
+            h_out: None,
+            d_bodies: None,
+            d_node_com: None,
+            d_node_meta: None,
+            d_perm: None,
+            d_out: None,
         }
     }
 }
@@ -676,17 +997,17 @@ impl<T, MacT> Default for BhBuffers<T, MacT> {
 enum BhCache {
     #[default]
     Empty,
-    Fp64(BhBuffers<f64, f64>),
-    Df32(BhBuffers<Df32, f32>),
-    Fp32(BhBuffers<f32, f32>),
+    Fp64(BhBuffers<f64>),
+    Df32(BhBuffers<Df32>),
+    Fp32(BhBuffers<f32>),
 }
 
 trait HasBhCache: GpuScalar {
-    fn bh_buffers(cache: &mut BhCache) -> &mut BhBuffers<Self, Self::MacScalar>;
+    fn bh_buffers(cache: &mut BhCache) -> &mut BhBuffers<Self>;
 }
 
 impl HasBhCache for f64 {
-    fn bh_buffers(cache: &mut BhCache) -> &mut BhBuffers<Self, Self::MacScalar> {
+    fn bh_buffers(cache: &mut BhCache) -> &mut BhBuffers<Self> {
         if !matches!(cache, BhCache::Fp64(_)) {
             *cache = BhCache::Fp64(BhBuffers::default());
         }
@@ -698,7 +1019,7 @@ impl HasBhCache for f64 {
 }
 
 impl HasBhCache for Df32 {
-    fn bh_buffers(cache: &mut BhCache) -> &mut BhBuffers<Self, Self::MacScalar> {
+    fn bh_buffers(cache: &mut BhCache) -> &mut BhBuffers<Self> {
         if !matches!(cache, BhCache::Df32(_)) {
             *cache = BhCache::Df32(BhBuffers::default());
         }
@@ -710,7 +1031,7 @@ impl HasBhCache for Df32 {
 }
 
 impl HasBhCache for f32 {
-    fn bh_buffers(cache: &mut BhCache) -> &mut BhBuffers<Self, Self::MacScalar> {
+    fn bh_buffers(cache: &mut BhCache) -> &mut BhBuffers<Self> {
         if !matches!(cache, BhCache::Fp32(_)) {
             *cache = BhCache::Fp32(BhBuffers::default());
         }
@@ -762,49 +1083,49 @@ impl GpuBarnesHutSolver {
         self.rt.resolve_precision(self.precision)
     }
 
-    fn run_typed<T: HasBhCache>(&self, tree: &Octree, params: &SimParams) -> ForceResult {
+    /// Evaluate forces and return a per-phase wall-clock breakdown (adds stream syncs between phases).
+    pub fn compute_forces_profiled(
+        &self,
+        particles: &Particles,
+        params: &SimParams,
+    ) -> (ForceResult, GpuPhaseTimings) {
+        let mut timings = GpuPhaseTimings::default();
+        if particles.len() <= 1 {
+            return (ForceResult::zeros(particles.len()), timings);
+        }
+        let t_all = Instant::now();
+        let t_tree = Instant::now();
+        let tree = Octree::build(particles, self.max_leaf_size);
+        timings.tree_build_ms = t_tree.elapsed().as_secs_f64() * 1e3;
+        let res = match self.effective_precision() {
+            GpuPrecision::Fp64 => self.run_typed::<f64>(&tree, params, Some(&mut timings)),
+            GpuPrecision::DoubleFp32 => self.run_typed::<Df32>(&tree, params, Some(&mut timings)),
+            GpuPrecision::Fp32 | GpuPrecision::Auto => {
+                self.run_typed::<f32>(&tree, params, Some(&mut timings))
+            }
+        };
+        timings.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
+        (res, timings)
+    }
+
+    fn run_typed<T: HasBhCache>(
+        &self,
+        tree: &Octree,
+        params: &SimParams,
+        mut timings: Option<&mut GpuPhaseTimings>,
+    ) -> ForceResult {
         let n = tree.x.len();
         let num_nodes = tree.nodes.len();
+        let ctx = &self.rt.ctx;
+        let stream = &self.rt.stream;
 
+        let t_pre = Instant::now();
         let root_center = tree.nodes[0].center;
         let root_scale = nearest_pow2(tree.nodes[0].half_size.max(params.softening).max(1e-30));
         let inv_scale = 1.0 / root_scale;
 
-        let mut com_x = Vec::with_capacity(num_nodes);
-        let mut com_y = Vec::with_capacity(num_nodes);
-        let mut com_z = Vec::with_capacity(num_nodes);
-        let mut node_mass = Vec::with_capacity(num_nodes);
-        let mut node_size2 = Vec::with_capacity(num_nodes);
-        let mut node_start = Vec::with_capacity(num_nodes);
-        let mut node_end = Vec::with_capacity(num_nodes);
-        let mut node_is_leaf = Vec::with_capacity(num_nodes);
-        let mut node_children = Vec::with_capacity(num_nodes * 8);
-
-        for node in &tree.nodes {
-            com_x.push(T::from_f64((node.com.x - root_center.x) * inv_scale));
-            com_y.push(T::from_f64((node.com.y - root_center.y) * inv_scale));
-            com_z.push(T::from_f64((node.com.z - root_center.z) * inv_scale));
-            node_mass.push(T::from_f64(node.total_mass));
-            let s = node.size() * inv_scale;
-            node_size2.push(T::mac_from_f64(s * s));
-            node_start.push(i32::try_from(node.start).expect("node.start exceeds i32::MAX"));
-            node_end.push(i32::try_from(node.end).expect("node.end exceeds i32::MAX"));
-            node_is_leaf.push(i32::from(node.is_leaf));
-            for &c in &node.children {
-                node_children.push(if c == NO_CHILD {
-                    -1i32
-                } else {
-                    i32::try_from(c).expect("child index exceeds i32::MAX")
-                });
-            }
-        }
-
-        let hx = convert_shifted_scaled::<T>(&tree.x, root_center.x, inv_scale);
-        let hy = convert_shifted_scaled::<T>(&tree.y, root_center.y, inv_scale);
-        let hz = convert_shifted_scaled::<T>(&tree.z, root_center.z, inv_scale);
-        let hm = convert_slice::<T>(&tree.mass);
-
         let n_i32 = i32::try_from(n).expect("particle count exceeds i32::MAX");
+        let num_nodes_i32 = i32::try_from(num_nodes).expect("node count exceeds i32::MAX");
         let theta2 = T::mac_from_f64(self.theta * self.theta);
         let g_one = T::from_f64(1.0);
         let eps_scaled = params.softening * inv_scale;
@@ -815,90 +1136,156 @@ impl GpuBarnesHutSolver {
             shared_mem_bytes: 0,
         };
 
-        let stream = &self.rt.stream;
-        let (h_ax, h_ay, h_az, h_pot) = {
-            let mut guard = self.cache.lock().unwrap();
-            let buf = T::bh_buffers(&mut guard);
-            ensure_upload(stream, &mut buf.d_x, &hx);
-            ensure_upload(stream, &mut buf.d_y, &hy);
-            ensure_upload(stream, &mut buf.d_z, &hz);
-            ensure_upload(stream, &mut buf.d_m, &hm);
-            ensure_upload(stream, &mut buf.d_cx, &com_x);
-            ensure_upload(stream, &mut buf.d_cy, &com_y);
-            ensure_upload(stream, &mut buf.d_cz, &com_z);
-            ensure_upload(stream, &mut buf.d_nm, &node_mass);
-            ensure_upload(stream, &mut buf.d_s2, &node_size2);
-            ensure_upload(stream, &mut buf.d_start, &node_start);
-            ensure_upload(stream, &mut buf.d_end, &node_end);
-            ensure_upload(stream, &mut buf.d_leaf, &node_is_leaf);
-            ensure_upload(stream, &mut buf.d_children, &node_children);
-            ensure_zeros(stream, &mut buf.d_ax, n);
-            ensure_zeros(stream, &mut buf.d_ay, n);
-            ensure_zeros(stream, &mut buf.d_az, n);
-            ensure_zeros(stream, &mut buf.d_pot, n);
+        let acc_scale = params.g * inv_scale * inv_scale;
+        let pot_scale = params.g * inv_scale;
 
-            let d_x = buf.d_x.as_ref().unwrap();
-            let d_y = buf.d_y.as_ref().unwrap();
-            let d_z = buf.d_z.as_ref().unwrap();
-            let d_m = buf.d_m.as_ref().unwrap();
-            let d_cx = buf.d_cx.as_ref().unwrap();
-            let d_cy = buf.d_cy.as_ref().unwrap();
-            let d_cz = buf.d_cz.as_ref().unwrap();
-            let d_nm = buf.d_nm.as_ref().unwrap();
-            let d_s2 = buf.d_s2.as_ref().unwrap();
-            let d_start = buf.d_start.as_ref().unwrap();
-            let d_end = buf.d_end.as_ref().unwrap();
-            let d_leaf = buf.d_leaf.as_ref().unwrap();
-            let d_children = buf.d_children.as_ref().unwrap();
-            let d_ax = buf.d_ax.as_mut().unwrap();
-            let d_ay = buf.d_ay.as_mut().unwrap();
-            let d_az = buf.d_az.as_mut().unwrap();
-            let d_pot = buf.d_pot.as_mut().unwrap();
+        let mut guard = self.cache.lock().unwrap();
+        let buf = T::bh_buffers(&mut guard);
+
+        // Pack tree-ordered particles, node monopoles/metadata, and permutation in parallel into pinned memory.
+        {
+            let h_bodies = ensure_pinned(ctx, &mut buf.h_bodies, n);
+            fill_bodies_shifted_scaled(
+                h_bodies,
+                &tree.x,
+                &tree.y,
+                &tree.z,
+                &tree.mass,
+                root_center,
+                inv_scale,
+            );
+
+            let h_perm = ensure_pinned(ctx, &mut buf.h_perm, n);
+            if n >= PARALLEL_THRESHOLD {
+                h_perm
+                    .par_iter_mut()
+                    .zip(tree.perm.par_iter())
+                    .for_each(|(dst, &p)| *dst = p as i32);
+            } else {
+                for (dst, &p) in h_perm.iter_mut().zip(tree.perm.iter()) {
+                    *dst = p as i32;
+                }
+            }
+
+            let h_com = ensure_pinned(ctx, &mut buf.h_node_com, num_nodes);
+            let h_meta = ensure_pinned(ctx, &mut buf.h_node_meta, num_nodes);
+            let cx0 = root_center.x;
+            let cy0 = root_center.y;
+            let cz0 = root_center.z;
+            if num_nodes >= PARALLEL_THRESHOLD / 2 {
+                h_com
+                    .par_iter_mut()
+                    .zip(h_meta.par_iter_mut())
+                    .zip(tree.nodes.par_iter())
+                    .for_each(|((c, m), node)| {
+                        *c = Body4 {
+                            x: T::from_f64((node.com.x - cx0) * inv_scale),
+                            y: T::from_f64((node.com.y - cy0) * inv_scale),
+                            z: T::from_f64((node.com.z - cz0) * inv_scale),
+                            m: T::from_f64(node.total_mass),
+                        };
+                        let s = node.size() * inv_scale;
+                        *m = T::make_bh_meta(
+                            node.start as i32,
+                            node.end as i32,
+                            node.subtree_end as i32,
+                            s * s,
+                        );
+                    });
+            } else {
+                for ((c, m), node) in h_com
+                    .iter_mut()
+                    .zip(h_meta.iter_mut())
+                    .zip(tree.nodes.iter())
+                {
+                    *c = Body4 {
+                        x: T::from_f64((node.com.x - cx0) * inv_scale),
+                        y: T::from_f64((node.com.y - cy0) * inv_scale),
+                        z: T::from_f64((node.com.z - cz0) * inv_scale),
+                        m: T::from_f64(node.total_mass),
+                    };
+                    let s = node.size() * inv_scale;
+                    *m = T::make_bh_meta(
+                        node.start as i32,
+                        node.end as i32,
+                        node.subtree_end as i32,
+                        s * s,
+                    );
+                }
+            }
+        }
+        if let Some(t) = timings.as_deref_mut() {
+            t.cpu_pre_ms = t_pre.elapsed().as_secs_f64() * 1e3;
+        }
+
+        let t_h2d = Instant::now();
+        {
+            let h_bodies = &buf.h_bodies.as_ref().unwrap().as_slice().unwrap()[..n];
+            let h_com = &buf.h_node_com.as_ref().unwrap().as_slice().unwrap()[..num_nodes];
+            let h_meta = &buf.h_node_meta.as_ref().unwrap().as_slice().unwrap()[..num_nodes];
+            let h_perm = &buf.h_perm.as_ref().unwrap().as_slice().unwrap()[..n];
+            ensure_upload(stream, &mut buf.d_bodies, h_bodies);
+            ensure_upload(stream, &mut buf.d_node_com, h_com);
+            ensure_upload(stream, &mut buf.d_node_meta, h_meta);
+            ensure_upload(stream, &mut buf.d_perm, h_perm);
+            ensure_device_uninit(stream, &mut buf.d_out, n);
+        }
+        if let Some(t) = timings.as_deref_mut() {
+            stream.synchronize().unwrap();
+            t.h2d_ms = t_h2d.elapsed().as_secs_f64() * 1e3;
+        }
+
+        let t_kern = Instant::now();
+        {
+            let d_bodies = buf.d_bodies.as_ref().unwrap();
+            let d_node_com = buf.d_node_com.as_ref().unwrap();
+            let d_node_meta = buf.d_node_meta.as_ref().unwrap();
+            let d_perm = buf.d_perm.as_ref().unwrap();
+            let d_out = buf.d_out.as_mut().unwrap();
 
             unsafe {
                 stream
                     .launch_builder(T::bh_fn(&self.rt))
-                    .arg(d_x)
-                    .arg(d_y)
-                    .arg(d_z)
-                    .arg(d_m)
-                    .arg(d_cx)
-                    .arg(d_cy)
-                    .arg(d_cz)
-                    .arg(d_nm)
-                    .arg(d_s2)
-                    .arg(d_start)
-                    .arg(d_end)
-                    .arg(d_leaf)
-                    .arg(d_children)
-                    .arg(d_ax)
-                    .arg(d_ay)
-                    .arg(d_az)
-                    .arg(d_pot)
+                    .arg(d_bodies)
+                    .arg(d_node_com)
+                    .arg(d_node_meta)
+                    .arg(d_perm)
+                    .arg(d_out)
                     .arg(&n_i32)
+                    .arg(&num_nodes_i32)
                     .arg(&theta2)
                     .arg(&g_one)
                     .arg(&eps2)
                     .launch(cfg)
                     .unwrap();
             }
+        }
+        if let Some(t) = timings.as_deref_mut() {
+            stream.synchronize().unwrap();
+            t.gpu_kernel_ms = t_kern.elapsed().as_secs_f64() * 1e3;
+        }
 
-            (
-                download_vec(stream, buf.d_ax.as_ref().unwrap(), n),
-                download_vec(stream, buf.d_ay.as_ref().unwrap(), n),
-                download_vec(stream, buf.d_az.as_ref().unwrap(), n),
-                download_vec(stream, buf.d_pot.as_ref().unwrap(), n),
-            )
-        };
+        let t_d2h = Instant::now();
+        let h_out = download_into_pinned(
+            ctx,
+            stream,
+            buf.d_out.as_ref().unwrap(),
+            &mut buf.h_out,
+            n,
+        );
+        // Pinned D2H is asynchronous in CUDA; wait once before CPU unpacks `h_out`.
+        stream.synchronize().unwrap();
+        if let Some(t) = timings.as_deref_mut() {
+            t.d2h_ms = t_d2h.elapsed().as_secs_f64() * 1e3;
+        }
 
-        let acc_scale = params.g * inv_scale * inv_scale;
-        let pot_scale = params.g * inv_scale;
-        let tree_ax = to_f64_scaled_vec(&h_ax, acc_scale);
-        let tree_ay = to_f64_scaled_vec(&h_ay, acc_scale);
-        let tree_az = to_f64_scaled_vec(&h_az, acc_scale);
-        let tree_pot = to_f64_scaled_vec(&h_pot, pot_scale);
-
-        scatter_tree_result(tree, &tree_ax, &tree_ay, &tree_az, &tree_pot)
+        // Output is already scattered to original particle indices on the GPU!
+        let t_post = Instant::now();
+        let res = unpack_out4_to_force_result(h_out, acc_scale, pot_scale);
+        if let Some(t) = timings {
+            t.cpu_post_ms = t_post.elapsed().as_secs_f64() * 1e3;
+        }
+        res
     }
 }
 
@@ -918,9 +1305,9 @@ impl GravitySolver for GpuBarnesHutSolver {
         }
         let tree = Octree::build(particles, self.max_leaf_size);
         match self.effective_precision() {
-            GpuPrecision::Fp64 => self.run_typed::<f64>(&tree, params),
-            GpuPrecision::DoubleFp32 => self.run_typed::<Df32>(&tree, params),
-            GpuPrecision::Fp32 | GpuPrecision::Auto => self.run_typed::<f32>(&tree, params),
+            GpuPrecision::Fp64 => self.run_typed::<f64>(&tree, params, None),
+            GpuPrecision::DoubleFp32 => self.run_typed::<Df32>(&tree, params, None),
+            GpuPrecision::Fp32 | GpuPrecision::Auto => self.run_typed::<f32>(&tree, params, None),
         }
     }
 }
@@ -930,25 +1317,25 @@ impl GravitySolver for GpuBarnesHutSolver {
 // =============================================================================
 
 struct FmmBuffers<T> {
-    d_x: Option<CudaSlice<T>>,
-    d_y: Option<CudaSlice<T>>,
-    d_z: Option<CudaSlice<T>>,
-    d_m: Option<CudaSlice<T>>,
-    d_pleaf: Option<CudaSlice<i32>>,
+    h_bodies: Option<PinnedHostSlice<Body4<T>>>,
+    h_out: Option<PinnedHostSlice<Out4<T>>>,
+    h_node_geom: Option<PinnedHostSlice<Body4<T>>>,
+    h_rtgt: Option<PinnedHostSlice<T>>,
+    h_mfull: Option<PinnedHostSlice<Complex2<T>>>,
+    h_lre: Option<PinnedHostSlice<T>>,
+    h_lim: Option<PinnedHostSlice<T>>,
+
+    d_bodies: Option<CudaSlice<Body4<T>>>,
+    d_tiles: Option<CudaSlice<P2pTile>>,
     d_p2p_off: Option<CudaSlice<i64>>,
     d_p2p_s0: Option<CudaSlice<i32>>,
     d_p2p_s1: Option<CudaSlice<i32>>,
-    d_ax: Option<CudaSlice<T>>,
-    d_ay: Option<CudaSlice<T>>,
-    d_az: Option<CudaSlice<T>>,
-    d_pot: Option<CudaSlice<T>>,
-    d_cx: Option<CudaSlice<T>>,
-    d_cy: Option<CudaSlice<T>>,
-    d_cz: Option<CudaSlice<T>>,
-    d_rsrc: Option<CudaSlice<T>>,
+    d_out: Option<CudaSlice<Out4<T>>>,
+
+    d_node_geom: Option<CudaSlice<Body4<T>>>,
     d_rtgt: Option<CudaSlice<T>>,
-    d_mre: Option<CudaSlice<T>>,
-    d_mim: Option<CudaSlice<T>>,
+    d_mfull: Option<CudaSlice<Complex2<T>>>,
+    d_active_tgts: Option<CudaSlice<i32>>,
     d_m2l_off: Option<CudaSlice<i64>>,
     d_m2l_src: Option<CudaSlice<i32>>,
     d_lre: Option<CudaSlice<T>>,
@@ -958,25 +1345,23 @@ struct FmmBuffers<T> {
 impl<T> Default for FmmBuffers<T> {
     fn default() -> Self {
         Self {
-            d_x: None,
-            d_y: None,
-            d_z: None,
-            d_m: None,
-            d_pleaf: None,
+            h_bodies: None,
+            h_out: None,
+            h_node_geom: None,
+            h_rtgt: None,
+            h_mfull: None,
+            h_lre: None,
+            h_lim: None,
+            d_bodies: None,
+            d_tiles: None,
             d_p2p_off: None,
             d_p2p_s0: None,
             d_p2p_s1: None,
-            d_ax: None,
-            d_ay: None,
-            d_az: None,
-            d_pot: None,
-            d_cx: None,
-            d_cy: None,
-            d_cz: None,
-            d_rsrc: None,
+            d_out: None,
+            d_node_geom: None,
             d_rtgt: None,
-            d_mre: None,
-            d_mim: None,
+            d_mfull: None,
+            d_active_tgts: None,
             d_m2l_off: None,
             d_m2l_src: None,
             d_lre: None,
@@ -1082,264 +1467,326 @@ impl GpuFmmSolver {
         self.rt.resolve_precision(self.precision)
     }
 
-    fn run_typed<T: HasFmmCache>(&self, tree: &Octree, params: &SimParams) -> ForceResult {
+    /// Evaluate forces and return a per-phase wall-clock breakdown (adds stream syncs between phases).
+    pub fn compute_forces_profiled(
+        &self,
+        particles: &Particles,
+        params: &SimParams,
+    ) -> (ForceResult, GpuPhaseTimings) {
+        let mut timings = GpuPhaseTimings::default();
+        if particles.len() <= 1 {
+            return (ForceResult::zeros(particles.len()), timings);
+        }
+        let t_all = Instant::now();
+        let t_tree = Instant::now();
+        let tree = Octree::build(particles, self.max_leaf_size);
+        timings.tree_build_ms = t_tree.elapsed().as_secs_f64() * 1e3;
+        let res = match self.effective_precision() {
+            GpuPrecision::Fp64 => self.run_typed::<f64>(&tree, params, Some(&mut timings)),
+            GpuPrecision::DoubleFp32 => self.run_typed::<Df32>(&tree, params, Some(&mut timings)),
+            GpuPrecision::Fp32 | GpuPrecision::Auto => {
+                self.run_typed::<f32>(&tree, params, Some(&mut timings))
+            }
+        };
+        timings.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
+        (res, timings)
+    }
+
+    fn run_typed<T: HasFmmCache>(
+        &self,
+        tree: &Octree,
+        params: &SimParams,
+        mut timings: Option<&mut GpuPhaseTimings>,
+    ) -> ForceResult {
         let n = tree.x.len();
         let num_nodes = tree.nodes.len();
         let p = self.order;
         let nc = num_coeffs(p);
         let nf = (p + 1) * (p + 1);
+        let ctx = &self.rt.ctx;
+        let stream = &self.rt.stream;
 
+        let t_pre = Instant::now();
         // 1. Parallel CPU P2M + M2M upward pass & unpacked full multipoles.
         let m_full = build_multipoles_full(tree, p, self.max_leaf_size, params.num_threads);
 
-        // 2. Build CSR M2L & P2P interaction lists via adaptive dual-tree traversal.
+        // 2. Build coalesced CSR M2L & P2P interaction lists + LPT-sorted work tiles.
         let lists = build_fmm_csr_lists(tree, self.theta, params.softening, p, params.num_threads);
 
         let root_center = tree.nodes[0].center;
         let root_scale = nearest_pow2(tree.nodes[0].half_size.max(params.softening).max(1e-30));
         let inv_scale = 1.0 / root_scale;
 
-        let hx = convert_shifted_scaled::<T>(&tree.x, root_center.x, inv_scale);
-        let hy = convert_shifted_scaled::<T>(&tree.y, root_center.y, inv_scale);
-        let hz = convert_shifted_scaled::<T>(&tree.z, root_center.z, inv_scale);
-        let hm = convert_slice::<T>(&tree.mass);
-
-        let n_i32 = i32::try_from(n).expect("particle count exceeds i32::MAX");
         let g_one = T::from_f64(1.0);
         let eps_scaled = params.softening * inv_scale;
         let eps2 = T::from_f64(eps_scaled * eps_scaled);
-        let p2p_cfg = LaunchConfig {
-            grid_dim: ((n as u32).div_ceil(P2P_BLOCK_SIZE), 1, 1),
-            block_dim: (P2P_BLOCK_SIZE, 1, 1),
-            shared_mem_bytes: 0,
-        };
+        let has_m2l = !lists.active_m2l_tgts.is_empty();
+        let num_tiles_i32 = i32::try_from(lists.p2p_tiles.len()).expect("P2P tile count exceeds i32");
 
-        let has_m2l = !lists.m2l_sources.is_empty();
         let mut r_tgt_raw = Vec::new();
-        let (cx, cy, cz, r_src_norm, r_tgt_norm, mre, mim) = if has_m2l {
-            let mut cx = Vec::with_capacity(num_nodes);
-            let mut cy = Vec::with_capacity(num_nodes);
-            let mut cz = Vec::with_capacity(num_nodes);
-            let mut r_src_norm = Vec::with_capacity(num_nodes);
-            let mut r_tgt_norm = Vec::with_capacity(num_nodes);
+        let mut guard = self.cache.lock().unwrap();
+        let buf = T::fmm_buffers(&mut guard);
+
+        // Pack tree-ordered particles into pinned memory in parallel.
+        {
+            let h_bodies = ensure_pinned(ctx, &mut buf.h_bodies, n);
+            fill_bodies_shifted_scaled(
+                h_bodies,
+                &tree.x,
+                &tree.y,
+                &tree.z,
+                &tree.mass,
+                root_center,
+                inv_scale,
+            );
+        }
+
+        if has_m2l {
             r_tgt_raw.resize(num_nodes, 1.0);
+            let h_geom = ensure_pinned(ctx, &mut buf.h_node_geom, num_nodes);
+            let h_rtgt = ensure_pinned(ctx, &mut buf.h_rtgt, num_nodes);
+            let cx0 = root_center.x;
+            let cy0 = root_center.y;
+            let cz0 = root_center.z;
+            let theta = self.theta;
 
-            for (v, nd) in tree.nodes.iter().enumerate() {
-                cx.push(T::from_f64((nd.center.x - root_center.x) * inv_scale));
-                cy.push(T::from_f64((nd.center.y - root_center.y) * inv_scale));
-                cz.push(T::from_f64((nd.center.z - root_center.z) * inv_scale));
-                r_src_norm.push(T::from_f64(nd.max_radius * inv_scale));
-
-                let rt = if nd.max_radius > 0.0 {
-                    nd.max_radius
-                } else {
-                    let beg = lists.m2l_offsets[v] as usize;
-                    let end = lists.m2l_offsets[v + 1] as usize;
-                    if beg < end {
-                        let mut d_min = f64::INFINITY;
-                        for &src_i32 in &lists.m2l_sources[beg..end] {
-                            let d = (nd.center - tree.nodes[src_i32 as usize].center).norm();
-                            d_min = d_min.min(d);
-                        }
-                        (0.5 * self.theta * d_min).max(1e-30)
-                    } else {
-                        1.0
-                    }
-                };
-                r_tgt_raw[v] = rt;
-                r_tgt_norm.push(T::from_f64(rt * inv_scale));
-            }
-
-            let mut mre = vec![T::default(); num_nodes * nf];
-            let mut mim = vec![T::default(); num_nodes * nf];
-            for (v, nd) in tree.nodes.iter().enumerate() {
-                let r_s = nd.max_radius;
-                let base = v * nf;
-                for deg in 0..=p {
-                    let row_scale = if deg == 0 {
-                        1.0
-                    } else if r_s > 0.0 {
-                        r_s.powi(-(deg as i32))
-                    } else {
-                        0.0
+            h_geom
+                .par_iter_mut()
+                .zip(h_rtgt.par_iter_mut())
+                .zip(r_tgt_raw.par_iter_mut())
+                .enumerate()
+                .for_each(|(v, ((g_out, rt_out), rt_raw))| {
+                    let nd = &tree.nodes[v];
+                    *g_out = Body4 {
+                        x: T::from_f64((nd.center.x - cx0) * inv_scale),
+                        y: T::from_f64((nd.center.y - cy0) * inv_scale),
+                        z: T::from_f64((nd.center.z - cz0) * inv_scale),
+                        m: T::from_f64(nd.max_radius * inv_scale),
                     };
-                    let row_start = base + deg * deg;
-                    let row_end = base + (deg + 1) * (deg + 1);
-                    for idx in row_start..row_end {
-                        mre[idx] = T::from_f64(m_full[idx].re * row_scale);
-                        mim[idx] = T::from_f64(m_full[idx].im * row_scale);
+                    let rt = if nd.max_radius > 0.0 {
+                        nd.max_radius
+                    } else {
+                        let beg = lists.m2l_offsets[v] as usize;
+                        let end = lists.m2l_offsets[v + 1] as usize;
+                        if beg < end {
+                            let mut d_min = f64::INFINITY;
+                            for &src_i32 in &lists.m2l_sources[beg..end] {
+                                let d = (nd.center - tree.nodes[src_i32 as usize].center).norm();
+                                d_min = d_min.min(d);
+                            }
+                            (0.5 * theta * d_min).max(1e-30)
+                        } else {
+                            1.0
+                        }
+                    };
+                    *rt_raw = rt;
+                    *rt_out = T::from_f64(rt * inv_scale);
+                });
+
+            let h_mfull = ensure_pinned(ctx, &mut buf.h_mfull, num_nodes * nf);
+            h_mfull
+                .par_chunks_mut(nf)
+                .zip(m_full.par_chunks(nf))
+                .zip(tree.nodes.par_iter())
+                .for_each(|((dst, m_src), nd)| {
+                    let r_s = nd.max_radius;
+                    let inv_rs = if r_s > 0.0 { 1.0 / r_s } else { 0.0 };
+                    let mut row_scale = 1.0;
+                    for deg in 0..=p {
+                        let row_start = deg * deg;
+                        let row_end = (deg + 1) * (deg + 1);
+                        for idx in row_start..row_end {
+                            dst[idx] = Complex2 {
+                                re: T::from_f64(m_src[idx].re * row_scale),
+                                im: T::from_f64(m_src[idx].im * row_scale),
+                            };
+                        }
+                        row_scale *= inv_rs;
                     }
-                }
-            }
+                });
+        }
+        if let Some(t) = timings.as_deref_mut() {
+            t.cpu_pre_ms = t_pre.elapsed().as_secs_f64() * 1e3;
+        }
 
-            (cx, cy, cz, r_src_norm, r_tgt_norm, mre, mim)
-        } else {
-            (
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            )
-        };
-
-        let stream = &self.rt.stream;
-        let (h_ax, h_ay, h_az, h_pot, m2l_res) = {
-            let mut guard = self.cache.lock().unwrap();
-            let buf = T::fmm_buffers(&mut guard);
-
-            ensure_upload(stream, &mut buf.d_x, &hx);
-            ensure_upload(stream, &mut buf.d_y, &hy);
-            ensure_upload(stream, &mut buf.d_z, &hz);
-            ensure_upload(stream, &mut buf.d_m, &hm);
-            ensure_upload(stream, &mut buf.d_pleaf, &lists.particle_leaf_idx);
+        let t_h2d = Instant::now();
+        {
+            let h_bodies = &buf.h_bodies.as_ref().unwrap().as_slice().unwrap()[..n];
+            ensure_upload(stream, &mut buf.d_bodies, h_bodies);
+            ensure_upload(stream, &mut buf.d_tiles, &lists.p2p_tiles);
             ensure_upload(stream, &mut buf.d_p2p_off, &lists.p2p_offsets);
             ensure_upload(stream, &mut buf.d_p2p_s0, &lists.p2p_src_start);
             ensure_upload(stream, &mut buf.d_p2p_s1, &lists.p2p_src_end);
-            ensure_zeros(stream, &mut buf.d_ax, n);
-            ensure_zeros(stream, &mut buf.d_ay, n);
-            ensure_zeros(stream, &mut buf.d_az, n);
-            ensure_zeros(stream, &mut buf.d_pot, n);
+            ensure_device_uninit(stream, &mut buf.d_out, n);
 
-            // 3a. GPU Near-Field P2P
-            {
-                let d_x = buf.d_x.as_ref().unwrap();
-                let d_y = buf.d_y.as_ref().unwrap();
-                let d_z = buf.d_z.as_ref().unwrap();
-                let d_m = buf.d_m.as_ref().unwrap();
-                let d_pleaf = buf.d_pleaf.as_ref().unwrap();
-                let d_p2p_off = buf.d_p2p_off.as_ref().unwrap();
-                let d_p2p_s0 = buf.d_p2p_s0.as_ref().unwrap();
-                let d_p2p_s1 = buf.d_p2p_s1.as_ref().unwrap();
-                let d_ax = buf.d_ax.as_mut().unwrap();
-                let d_ay = buf.d_ay.as_mut().unwrap();
-                let d_az = buf.d_az.as_mut().unwrap();
-                let d_pot = buf.d_pot.as_mut().unwrap();
-
-                unsafe {
-                    stream
-                        .launch_builder(T::p2p_fn(&self.rt))
-                        .arg(d_x)
-                        .arg(d_y)
-                        .arg(d_z)
-                        .arg(d_m)
-                        .arg(d_pleaf)
-                        .arg(d_p2p_off)
-                        .arg(d_p2p_s0)
-                        .arg(d_p2p_s1)
-                        .arg(d_ax)
-                        .arg(d_ay)
-                        .arg(d_az)
-                        .arg(d_pot)
-                        .arg(&n_i32)
-                        .arg(&g_one)
-                        .arg(&eps2)
-                        .launch(p2p_cfg)
-                        .unwrap();
-                }
-            }
-
-            // 3b. GPU Far-Field M2L
-            let m2l_res = if has_m2l {
-                ensure_upload(stream, &mut buf.d_cx, &cx);
-                ensure_upload(stream, &mut buf.d_cy, &cy);
-                ensure_upload(stream, &mut buf.d_cz, &cz);
-                ensure_upload(stream, &mut buf.d_rsrc, &r_src_norm);
-                ensure_upload(stream, &mut buf.d_rtgt, &r_tgt_norm);
-                ensure_upload(stream, &mut buf.d_mre, &mre);
-                ensure_upload(stream, &mut buf.d_mim, &mim);
+            if has_m2l {
+                let h_geom = &buf.h_node_geom.as_ref().unwrap().as_slice().unwrap()[..num_nodes];
+                let h_rtgt = &buf.h_rtgt.as_ref().unwrap().as_slice().unwrap()[..num_nodes];
+                let h_mfull = &buf.h_mfull.as_ref().unwrap().as_slice().unwrap()[..num_nodes * nf];
+                ensure_upload(stream, &mut buf.d_node_geom, h_geom);
+                ensure_upload(stream, &mut buf.d_rtgt, h_rtgt);
+                ensure_upload(stream, &mut buf.d_mfull, h_mfull);
+                ensure_upload(stream, &mut buf.d_active_tgts, &lists.active_m2l_tgts);
                 ensure_upload(stream, &mut buf.d_m2l_off, &lists.m2l_offsets);
                 ensure_upload(stream, &mut buf.d_m2l_src, &lists.m2l_sources);
-                ensure_zeros(stream, &mut buf.d_lre, num_nodes * nc);
-                ensure_zeros(stream, &mut buf.d_lim, num_nodes * nc);
+                ensure_device_uninit(stream, &mut buf.d_lre, num_nodes * nc);
+                ensure_device_uninit(stream, &mut buf.d_lim, num_nodes * nc);
+            }
+        }
+        if let Some(t) = timings.as_deref_mut() {
+            stream.synchronize().unwrap();
+            t.h2d_ms = t_h2d.elapsed().as_secs_f64() * 1e3;
+        }
 
-                let num_nodes_i32 =
-                    i32::try_from(num_nodes).expect("octree node count exceeds i32::MAX");
-                let p_i32 = p as i32;
-                let m2l_cfg = LaunchConfig {
-                    grid_dim: (num_nodes as u32, 1, 1),
-                    block_dim: (M2L_BLOCK_SIZE, 1, 1),
-                    shared_mem_bytes: 0,
-                };
+        // 3a. GPU Near-Field P2P (4 warps per 32-particle leaf tile, LPT-sorted).
+        if !lists.p2p_tiles.is_empty() {
+            let p2p_cfg = LaunchConfig {
+                grid_dim: (lists.p2p_tiles.len() as u32, 1, 1),
+                block_dim: (P2P_BLOCK_SIZE, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let d_bodies = buf.d_bodies.as_ref().unwrap();
+            let d_tiles = buf.d_tiles.as_ref().unwrap();
+            let d_p2p_off = buf.d_p2p_off.as_ref().unwrap();
+            let d_p2p_s0 = buf.d_p2p_s0.as_ref().unwrap();
+            let d_p2p_s1 = buf.d_p2p_s1.as_ref().unwrap();
+            let d_out = buf.d_out.as_mut().unwrap();
 
-                {
-                    let d_cx = buf.d_cx.as_ref().unwrap();
-                    let d_cy = buf.d_cy.as_ref().unwrap();
-                    let d_cz = buf.d_cz.as_ref().unwrap();
-                    let d_rsrc = buf.d_rsrc.as_ref().unwrap();
-                    let d_rtgt = buf.d_rtgt.as_ref().unwrap();
-                    let d_mre = buf.d_mre.as_ref().unwrap();
-                    let d_mim = buf.d_mim.as_ref().unwrap();
-                    let d_m2l_off = buf.d_m2l_off.as_ref().unwrap();
-                    let d_m2l_src = buf.d_m2l_src.as_ref().unwrap();
-                    let d_lre = buf.d_lre.as_mut().unwrap();
-                    let d_lim = buf.d_lim.as_mut().unwrap();
+            let t_p2p = Instant::now();
+            unsafe {
+                stream
+                    .launch_builder(T::p2p_fn(&self.rt))
+                    .arg(d_bodies)
+                    .arg(d_tiles)
+                    .arg(d_p2p_off)
+                    .arg(d_p2p_s0)
+                    .arg(d_p2p_s1)
+                    .arg(d_out)
+                    .arg(&num_tiles_i32)
+                    .arg(&g_one)
+                    .arg(&eps2)
+                    .launch(p2p_cfg)
+                    .unwrap();
+            }
+            if let Some(t) = timings.as_deref_mut() {
+                stream.synchronize().unwrap();
+                t.gpu_kernel_ms = t_p2p.elapsed().as_secs_f64() * 1e3;
+            }
+        }
 
-                    unsafe {
-                        stream
-                            .launch_builder(T::m2l_fn(&self.rt))
-                            .arg(d_cx)
-                            .arg(d_cy)
-                            .arg(d_cz)
-                            .arg(d_rsrc)
-                            .arg(d_rtgt)
-                            .arg(d_mre)
-                            .arg(d_mim)
-                            .arg(d_m2l_off)
-                            .arg(d_m2l_src)
-                            .arg(d_lre)
-                            .arg(d_lim)
-                            .arg(&num_nodes_i32)
-                            .arg(&p_i32)
-                            .launch(m2l_cfg)
-                            .unwrap();
-                    }
-                }
-
-                Some((
-                    download_vec(stream, buf.d_lre.as_ref().unwrap(), num_nodes * nc),
-                    download_vec(stream, buf.d_lim.as_ref().unwrap(), num_nodes * nc),
-                ))
-            } else {
-                None
+        // 3b. GPU Far-Field M2L (1 warp per active target node, zero __syncthreads__).
+        if has_m2l {
+            let num_active = lists.active_m2l_tgts.len();
+            let num_active_i32 =
+                i32::try_from(num_active).expect("active target count exceeds i32::MAX");
+            let p_i32 = p as i32;
+            let nfull = (2 * p + 1) * (2 * p + 1);
+            let smem_bytes = (M2L_WARPS_PER_BLOCK as usize) * 2 * nfull * size_of::<T>();
+            let m2l_cfg = LaunchConfig {
+                grid_dim: ((num_active as u32).div_ceil(M2L_WARPS_PER_BLOCK), 1, 1),
+                block_dim: (M2L_BLOCK_SIZE, 1, 1),
+                shared_mem_bytes: smem_bytes as u32,
             };
 
-            (
-                download_vec(stream, buf.d_ax.as_ref().unwrap(), n),
-                download_vec(stream, buf.d_ay.as_ref().unwrap(), n),
-                download_vec(stream, buf.d_az.as_ref().unwrap(), n),
-                download_vec(stream, buf.d_pot.as_ref().unwrap(), n),
-                m2l_res,
-            )
-        };
+            let d_node_geom = buf.d_node_geom.as_ref().unwrap();
+            let d_rtgt = buf.d_rtgt.as_ref().unwrap();
+            let d_mfull = buf.d_mfull.as_ref().unwrap();
+            let d_active_tgts = buf.d_active_tgts.as_ref().unwrap();
+            let d_m2l_off = buf.d_m2l_off.as_ref().unwrap();
+            let d_m2l_src = buf.d_m2l_src.as_ref().unwrap();
+            let d_lre = buf.d_lre.as_mut().unwrap();
+            let d_lim = buf.d_lim.as_mut().unwrap();
+            let m2l_fn = if p <= 6 {
+                T::m2l_p6_fn(&self.rt)
+            } else {
+                T::m2l_p10_fn(&self.rt)
+            };
 
-        let mut locals = vec![Complex::ZERO; num_nodes * nc];
-        if let Some((lre, lim)) = m2l_res {
-            for tgt in 0..num_nodes {
-                if lists.m2l_offsets[tgt] == lists.m2l_offsets[tgt + 1] {
-                    continue;
-                }
-                let inv_r = 1.0 / r_tgt_raw[tgt];
-                let base = tgt * nc;
-                for l in 0..=p {
-                    let scale_l = inv_scale * inv_r.powi(l as i32);
-                    for q in 0..=l {
-                        let k = base + harmonic_idx(l, q);
-                        locals[k] =
-                            Complex::new(lre[k].to_f64() * scale_l, lim[k].to_f64() * scale_l);
-                    }
-                }
+            let t_m2l = Instant::now();
+            unsafe {
+                stream
+                    .launch_builder(m2l_fn)
+                    .arg(d_node_geom)
+                    .arg(d_rtgt)
+                    .arg(d_mfull)
+                    .arg(d_active_tgts)
+                    .arg(d_m2l_off)
+                    .arg(d_m2l_src)
+                    .arg(d_lre)
+                    .arg(d_lim)
+                    .arg(&num_active_i32)
+                    .arg(&p_i32)
+                    .launch(m2l_cfg)
+                    .unwrap();
             }
+            if let Some(t) = timings.as_deref_mut() {
+                stream.synchronize().unwrap();
+                t.gpu_kernel2_ms = t_m2l.elapsed().as_secs_f64() * 1e3;
+            }
+        }
+
+        let t_d2h = Instant::now();
+        let h_out = download_into_pinned(
+            ctx,
+            stream,
+            buf.d_out.as_ref().unwrap(),
+            &mut buf.h_out,
+            n,
+        );
+        let m2l_len = if has_m2l { num_nodes * nc } else { 0 };
+        if has_m2l {
+            let _ = download_into_pinned(
+                ctx,
+                stream,
+                buf.d_lre.as_ref().unwrap(),
+                &mut buf.h_lre,
+                m2l_len,
+            );
+            let _ = download_into_pinned(
+                ctx,
+                stream,
+                buf.d_lim.as_ref().unwrap(),
+                &mut buf.h_lim,
+                m2l_len,
+            );
+        }
+        // Pinned D2H is asynchronous in CUDA; wait once before CPU unpacks outputs.
+        stream.synchronize().unwrap();
+        if let Some(t) = timings.as_deref_mut() {
+            t.d2h_ms = t_d2h.elapsed().as_secs_f64() * 1e3;
+        }
+
+        let t_post = Instant::now();
+        let mut locals = vec![Complex::ZERO; num_nodes * nc];
+        if has_m2l {
+            let lre = &buf.h_lre.as_ref().unwrap().as_slice().unwrap()[..m2l_len];
+            let lim = &buf.h_lim.as_ref().unwrap().as_slice().unwrap()[..m2l_len];
+            locals
+                .par_chunks_mut(nc)
+                .enumerate()
+                .for_each(|(tgt, loc_slice)| {
+                    if lists.m2l_offsets[tgt] == lists.m2l_offsets[tgt + 1] {
+                        return;
+                    }
+                    let inv_r = 1.0 / r_tgt_raw[tgt];
+                    let base = tgt * nc;
+                    let mut scale_l = inv_scale;
+                    for l in 0..=p {
+                        for q in 0..=l {
+                            let h = harmonic_idx(l, q);
+                            let k = base + h;
+                            loc_slice[h] =
+                                Complex::new(lre[k].to_f64() * scale_l, lim[k].to_f64() * scale_l);
+                        }
+                        scale_l *= inv_r;
+                    }
+                });
         }
 
         let acc_scale = params.g * inv_scale * inv_scale;
         let pot_scale = params.g * inv_scale;
-        let mut tree_ax = to_f64_scaled_vec(&h_ax, acc_scale);
-        let mut tree_ay = to_f64_scaled_vec(&h_ay, acc_scale);
-        let mut tree_az = to_f64_scaled_vec(&h_az, acc_scale);
-        let mut tree_pot = to_f64_scaled_vec(&h_pot, pot_scale);
+        let mut tree_forces = unpack_out4_to_force_result(h_out, acc_scale, pot_scale);
+        drop(guard);
 
         // 4. Parallel CPU downward L2L + L2P pass accumulating far-field onto GPU P2P forces.
         finish_downward_and_l2p(
@@ -1349,13 +1796,23 @@ impl GpuFmmSolver {
             params.g,
             params.num_threads,
             &mut locals,
-            &mut tree_ax,
-            &mut tree_ay,
-            &mut tree_az,
-            &mut tree_pot,
+            &mut tree_forces.ax,
+            &mut tree_forces.ay,
+            &mut tree_forces.az,
+            &mut tree_forces.potential,
         );
 
-        scatter_tree_result(tree, &tree_ax, &tree_ay, &tree_az, &tree_pot)
+        let res = scatter_tree_result_parallel(
+            tree,
+            &tree_forces.ax,
+            &tree_forces.ay,
+            &tree_forces.az,
+            &tree_forces.potential,
+        );
+        if let Some(t) = timings {
+            t.cpu_post_ms = t_post.elapsed().as_secs_f64() * 1e3;
+        }
+        res
     }
 }
 
@@ -1375,9 +1832,9 @@ impl GravitySolver for GpuFmmSolver {
         }
         let tree = Octree::build(particles, self.max_leaf_size);
         match self.effective_precision() {
-            GpuPrecision::Fp64 => self.run_typed::<f64>(&tree, params),
-            GpuPrecision::DoubleFp32 => self.run_typed::<Df32>(&tree, params),
-            GpuPrecision::Fp32 | GpuPrecision::Auto => self.run_typed::<f32>(&tree, params),
+            GpuPrecision::Fp64 => self.run_typed::<f64>(&tree, params, None),
+            GpuPrecision::DoubleFp32 => self.run_typed::<Df32>(&tree, params, None),
+            GpuPrecision::Fp32 | GpuPrecision::Auto => self.run_typed::<f32>(&tree, params, None),
         }
     }
 }
@@ -1388,7 +1845,7 @@ impl GravitySolver for GpuFmmSolver {
 
 fn compute_particles_center_scale(particles: &Particles, softening: f64) -> (Vec3, f64) {
     let n = particles.len();
-    let (min_x, min_y, min_z, max_x, max_y, max_z) = if n >= PARALLEL_CONVERT_THRESHOLD {
+    let (min_x, min_y, min_z, max_x, max_y, max_z) = if n >= PARALLEL_THRESHOLD {
         (0..n)
             .into_par_iter()
             .chunks(4096)
@@ -1459,7 +1916,21 @@ fn compute_particles_center_scale(particles: &Particles, softening: f64) -> (Vec
     (center, scale)
 }
 
-fn scatter_tree_result(
+#[derive(Clone, Copy)]
+struct SendMutPtr(*mut f64);
+unsafe impl Send for SendMutPtr {}
+unsafe impl Sync for SendMutPtr {}
+
+impl SendMutPtr {
+    #[inline]
+    unsafe fn write_at(self, idx: usize, val: f64) {
+        unsafe { *self.0.add(idx) = val };
+    }
+}
+
+/// Parallel scatter from DFS tree order back to original particle indices.
+/// Safety: `tree.perm` is a bijection on `0..n`, so every index writes to a distinct slot.
+fn scatter_tree_result_parallel(
     tree: &Octree,
     tree_ax: &[f64],
     tree_ay: &[f64],
@@ -1467,24 +1938,79 @@ fn scatter_tree_result(
     tree_pot: &[f64],
 ) -> ForceResult {
     let n = tree.perm.len();
-    let mut out = ForceResult::zeros(n);
-    for tree_i in 0..n {
-        let orig_i = tree.perm[tree_i];
-        out.ax[orig_i] = tree_ax[tree_i];
-        out.ay[orig_i] = tree_ay[tree_i];
-        out.az[orig_i] = tree_az[tree_i];
-        out.potential[orig_i] = tree_pot[tree_i];
+    if n < PARALLEL_THRESHOLD {
+        let mut out = ForceResult::zeros(n);
+        for tree_i in 0..n {
+            let orig_i = tree.perm[tree_i];
+            out.ax[orig_i] = tree_ax[tree_i];
+            out.ay[orig_i] = tree_ay[tree_i];
+            out.az[orig_i] = tree_az[tree_i];
+            out.potential[orig_i] = tree_pot[tree_i];
+        }
+        return out;
     }
-    out
+
+    let mut ax = vec![0.0; n];
+    let mut ay = vec![0.0; n];
+    let mut az = vec![0.0; n];
+    let mut potential = vec![0.0; n];
+
+    let p_ax = SendMutPtr(ax.as_mut_ptr());
+    let p_ay = SendMutPtr(ay.as_mut_ptr());
+    let p_az = SendMutPtr(az.as_mut_ptr());
+    let p_pot = SendMutPtr(potential.as_mut_ptr());
+
+    tree.perm.par_iter().enumerate().for_each(|(tree_i, &orig_i)| unsafe {
+        debug_assert!(orig_i < n);
+        p_ax.write_at(orig_i, tree_ax[tree_i]);
+        p_ay.write_at(orig_i, tree_ay[tree_i]);
+        p_az.write_at(orig_i, tree_az[tree_i]);
+        p_pot.write_at(orig_i, tree_pot[tree_i]);
+    });
+
+    ForceResult {
+        ax,
+        ay,
+        az,
+        potential,
+    }
 }
 
 struct FmmCsrLists {
     m2l_offsets: Vec<i64>,
     m2l_sources: Vec<i32>,
-    particle_leaf_idx: Vec<i32>,
+    active_m2l_tgts: Vec<i32>,
+    p2p_tiles: Vec<P2pTile>,
     p2p_offsets: Vec<i64>,
     p2p_src_start: Vec<i32>,
     p2p_src_end: Vec<i32>,
+}
+
+/// Sort and merge contiguous `[s0, s1)` particle intervals (`a.1 == b.0` -> `(a.0, b.1)`).
+fn coalesce_ranges(ranges: &mut Vec<(i32, i32)>) -> usize {
+    if ranges.is_empty() {
+        return 0;
+    }
+    ranges.sort_unstable_by_key(|&(s0, _)| s0);
+    let mut write = 0usize;
+    let mut total_src = 0usize;
+    let (mut cur_s0, mut cur_s1) = ranges[0];
+    for idx in 1..ranges.len() {
+        let (s0, s1) = ranges[idx];
+        if s0 <= cur_s1 {
+            cur_s1 = cur_s1.max(s1);
+        } else {
+            total_src += (cur_s1 - cur_s0) as usize;
+            ranges[write] = (cur_s0, cur_s1);
+            write += 1;
+            cur_s0 = s0;
+            cur_s1 = s1;
+        }
+    }
+    total_src += (cur_s1 - cur_s0) as usize;
+    ranges[write] = (cur_s0, cur_s1);
+    ranges.truncate(write + 1);
+    total_src
 }
 
 fn build_fmm_csr_lists(
@@ -1497,15 +2023,16 @@ fn build_fmm_csr_lists(
     let num_nodes = tree.nodes.len();
     let num_leaves = tree.leaves.len();
     let n = tree.x.len();
+    let soft_guard = if eps > 0.0 {
+        (2.0 * order as f64).clamp(4.0, 20.0) * eps
+    } else {
+        0.0
+    };
+    const SQRT3: f64 = 1.732_050_807_568_877_2;
 
     let mut leaf_slot = vec![-1i32; num_nodes];
-    let mut particle_leaf_idx = vec![0i32; n];
     for (slot, &node_u32) in tree.leaves.iter().enumerate() {
-        let nid = node_u32 as usize;
-        let slot_i32 = i32::try_from(slot).expect("leaf count exceeds i32::MAX");
-        leaf_slot[nid] = slot_i32;
-        let node = &tree.nodes[nid];
-        particle_leaf_idx[node.start..node.end].fill(slot_i32);
+        leaf_slot[node_u32 as usize] = i32::try_from(slot).expect("leaf count exceeds i32::MAX");
     }
 
     let mut upper_m2l: Vec<Vec<i32>> = vec![Vec::new(); num_nodes];
@@ -1515,9 +2042,11 @@ fn build_fmm_csr_lists(
 
     let mut m2l_offsets = Vec::with_capacity(num_nodes + 1);
     let mut m2l_sources = Vec::new();
+    let mut active_m2l_tgts = Vec::new();
     let mut p2p_offsets = Vec::with_capacity(num_leaves + 1);
     let mut p2p_src_start = Vec::new();
     let mut p2p_src_end = Vec::new();
+    let mut p2p_tiles = Vec::new();
 
     run_in_pool(num_threads, || {
         let n_threads = current_num_threads();
@@ -1564,6 +2093,7 @@ fn build_fmm_csr_lists(
         struct TaskCsrLists {
             m2l: Vec<Vec<i32>>,
             p2p: Vec<Vec<(i32, i32)>>,
+            p2p_work: Vec<usize>,
         }
 
         let task_results: Vec<TaskCsrLists> = task_roots
@@ -1600,13 +2130,23 @@ fn build_fmm_csr_lists(
                         }
                         let ns = &tree.nodes[src];
                         let nt = &tree.nodes[tgt];
-                        if ns.is_leaf && nt.is_leaf {
-                            let lslot = leaf_slot[tgt] as usize - leaf_base;
-                            local_p2p[lslot].push((
-                                i32::try_from(ns.start).expect("node.start exceeds i32::MAX"),
-                                i32::try_from(ns.end).expect("node.end exceeds i32::MAX"),
-                            ));
-                            continue;
+                        if nt.is_leaf {
+                            if ns.is_leaf {
+                                let lslot = leaf_slot[tgt] as usize - leaf_base;
+                                local_p2p[lslot].push((ns.start as i32, ns.end as i32));
+                                continue;
+                            }
+                            // Exact triangle-inequality softening short-circuit:
+                            // If every descendant center of `src` lies within `soft_guard` of `nt.center`,
+                            // no descendant can pass `fmm_mac`, so the entire subtree `[ns.start, ns.end)` is P2P.
+                            if soft_guard > 0.0 {
+                                let d = (nt.center - ns.center).norm();
+                                if d + SQRT3 * ns.half_size <= soft_guard {
+                                    let lslot = leaf_slot[tgt] as usize - leaf_base;
+                                    local_p2p[lslot].push((ns.start as i32, ns.end as i32));
+                                    continue;
+                                }
+                            }
                         }
                         let split_src = if ns.is_leaf {
                             false
@@ -1631,52 +2171,162 @@ fn build_fmm_csr_lists(
                     }
                 }
 
+                // Coalesce contiguous source particle ranges for every leaf in this task.
+                let mut p2p_work = Vec::with_capacity(leaf_count);
+                for ranges in &mut local_p2p {
+                    p2p_work.push(coalesce_ranges(ranges));
+                }
+
                 TaskCsrLists {
                     m2l: local_m2l,
                     p2p: local_p2p,
+                    p2p_work,
                 }
             })
             .collect();
 
+        // Build M2L offsets + active target list, then flatten `m2l_sources` in parallel across tasks.
+        let mut active_with_len: Vec<(i32, usize)> = Vec::with_capacity(num_nodes);
+        let mut task_m2l_byte_ranges: Vec<(usize, usize)> = vec![(0, 0); task_results.len()];
+        let mut upper_m2l_offsets: Vec<(usize, usize)> = Vec::new();
+        let mut m2l_cursor = 0usize;
         m2l_offsets.push(0i64);
         let mut nid = 0usize;
         while nid < num_nodes {
             if is_task_root[nid] {
                 let tid = task_id_of_node[nid];
-                for list in &task_results[tid].m2l {
-                    m2l_sources.extend_from_slice(list);
+                let beg = m2l_cursor;
+                for (offset, list) in task_results[tid].m2l.iter().enumerate() {
+                    if !list.is_empty() {
+                        active_with_len.push(((nid + offset) as i32, list.len()));
+                    }
+                    m2l_cursor += list.len();
                     m2l_offsets.push(
-                        i64::try_from(m2l_sources.len()).expect("M2L CSR offset exceeds i64::MAX"),
+                        i64::try_from(m2l_cursor).expect("M2L CSR offset exceeds i64::MAX"),
                     );
                 }
+                task_m2l_byte_ranges[tid] = (beg, m2l_cursor);
                 nid = tree.nodes[nid].subtree_end;
             } else {
-                m2l_sources.extend_from_slice(&upper_m2l[nid]);
-                m2l_offsets.push(
-                    i64::try_from(m2l_sources.len()).expect("M2L CSR offset exceeds i64::MAX"),
-                );
+                let list = &upper_m2l[nid];
+                if !list.is_empty() {
+                    active_with_len.push((nid as i32, list.len()));
+                    upper_m2l_offsets.push((nid, m2l_cursor));
+                }
+                m2l_cursor += list.len();
+                m2l_offsets
+                    .push(i64::try_from(m2l_cursor).expect("M2L CSR offset exceeds i64::MAX"));
                 nid += 1;
             }
         }
-
-        p2p_offsets.push(0i64);
-        for task in &task_results {
-            for list in &task.p2p {
-                for &(s0, s1) in list {
-                    p2p_src_start.push(s0);
-                    p2p_src_end.push(s1);
-                }
-                p2p_offsets.push(
-                    i64::try_from(p2p_src_start.len()).expect("P2P CSR offset exceeds i64::MAX"),
-                );
-            }
+        m2l_sources = vec![0i32; m2l_cursor];
+        for (upper_nid, dst_off) in upper_m2l_offsets {
+            let src = &upper_m2l[upper_nid];
+            m2l_sources[dst_off..dst_off + src.len()].copy_from_slice(src);
         }
+        {
+            let mut m2l_slices: Vec<&mut [i32]> = Vec::with_capacity(task_results.len());
+            let mut rest = &mut m2l_sources[..];
+            let mut pos = 0usize;
+            for &(beg, end) in &task_m2l_byte_ranges {
+                let skip = beg - pos;
+                let (_, after) = rest.split_at_mut(skip);
+                let (mine, rem) = after.split_at_mut(end - beg);
+                m2l_slices.push(mine);
+                rest = rem;
+                pos = end;
+            }
+            m2l_slices
+                .into_par_iter()
+                .zip(task_results.par_iter())
+                .for_each(|(dst, task)| {
+                    let mut k = 0usize;
+                    for list in &task.m2l {
+                        let len = list.len();
+                        if len > 0 {
+                            dst[k..k + len].copy_from_slice(list);
+                            k += len;
+                        }
+                    }
+                });
+        }
+        // LPT scheduling: process nodes with largest M2L lists first to eliminate SM tail stragglers.
+        active_with_len.par_sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        active_m2l_tgts = active_with_len.into_iter().map(|(id, _)| id).collect();
+
+        // Build P2P offsets + tiles, then flatten `p2p_src_start`/`p2p_src_end` in parallel across tasks.
+        let mut tiles_with_work: Vec<(P2pTile, usize)> =
+            Vec::with_capacity(n.div_ceil(32) + num_leaves);
+        let mut task_p2p_lens: Vec<usize> = Vec::with_capacity(task_results.len());
+        let mut p2p_cursor = 0usize;
+        p2p_offsets.push(0i64);
+        let mut global_leaf = 0usize;
+        for task in &task_results {
+            let beg = p2p_cursor;
+            for (list, &work) in task.p2p.iter().zip(task.p2p_work.iter()) {
+                p2p_cursor += list.len();
+                p2p_offsets
+                    .push(i64::try_from(p2p_cursor).expect("P2P CSR offset exceeds i64::MAX"));
+
+                let leaf_node = &tree.nodes[tree.leaves[global_leaf] as usize];
+                let mut pos = leaf_node.start;
+                while pos < leaf_node.end {
+                    let end = (pos + 32).min(leaf_node.end);
+                    tiles_with_work.push((
+                        P2pTile {
+                            start: pos as i32,
+                            end: end as i32,
+                            leaf: global_leaf as i32,
+                            _pad: 0,
+                        },
+                        work,
+                    ));
+                    pos = end;
+                }
+                global_leaf += 1;
+            }
+            task_p2p_lens.push(p2p_cursor - beg);
+        }
+        p2p_src_start = vec![0i32; p2p_cursor];
+        p2p_src_end = vec![0i32; p2p_cursor];
+        {
+            let mut s0_slices: Vec<&mut [i32]> = Vec::with_capacity(task_results.len());
+            let mut s1_slices: Vec<&mut [i32]> = Vec::with_capacity(task_results.len());
+            let mut r0 = &mut p2p_src_start[..];
+            let mut r1 = &mut p2p_src_end[..];
+            for &len in &task_p2p_lens {
+                let (m0, rem0) = r0.split_at_mut(len);
+                let (m1, rem1) = r1.split_at_mut(len);
+                s0_slices.push(m0);
+                s1_slices.push(m1);
+                r0 = rem0;
+                r1 = rem1;
+            }
+            s0_slices
+                .into_par_iter()
+                .zip(s1_slices.into_par_iter())
+                .zip(task_results.par_iter())
+                .for_each(|((d0, d1), task)| {
+                    let mut k = 0usize;
+                    for list in &task.p2p {
+                        for &(s0, s1) in list {
+                            d0[k] = s0;
+                            d1[k] = s1;
+                            k += 1;
+                        }
+                    }
+                });
+        }
+        // LPT scheduling: heaviest dense-core P2P tiles execute first across all SMs.
+        tiles_with_work.par_sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        p2p_tiles = tiles_with_work.into_iter().map(|(tile, _)| tile).collect();
     });
 
     FmmCsrLists {
         m2l_offsets,
         m2l_sources,
-        particle_leaf_idx,
+        active_m2l_tgts,
+        p2p_tiles,
         p2p_offsets,
         p2p_src_start,
         p2p_src_end,

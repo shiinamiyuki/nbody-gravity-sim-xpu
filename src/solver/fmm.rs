@@ -102,6 +102,36 @@ pub fn harmonic_get(data: &[Complex], n: usize, m: isize) -> Complex {
     }
 }
 
+// Precomputed reciprocals for `eval_regular` (eliminates FP divisions in P2M/L2P inner loops).
+const MAX_FAST_REG_ORDER: usize = 16;
+
+const fn build_inv_diag() -> [f64; MAX_FAST_REG_ORDER + 1] {
+    let mut tbl = [0.0; MAX_FAST_REG_ORDER + 1];
+    let mut m = 1;
+    while m <= MAX_FAST_REG_ORDER {
+        tbl[m] = 0.5 / m as f64;
+        m += 1;
+    }
+    tbl
+}
+
+const fn build_inv_nm2() -> [f64; (MAX_FAST_REG_ORDER + 1) * (MAX_FAST_REG_ORDER + 1)] {
+    let mut tbl = [0.0; (MAX_FAST_REG_ORDER + 1) * (MAX_FAST_REG_ORDER + 1)];
+    let mut n = 0;
+    while n <= MAX_FAST_REG_ORDER {
+        let mut m = 0;
+        while m < n {
+            tbl[n * (MAX_FAST_REG_ORDER + 1) + m] = 1.0 / ((n * n - m * m) as f64);
+            m += 1;
+        }
+        n += 1;
+    }
+    tbl
+}
+
+static INV_DIAG: [f64; MAX_FAST_REG_ORDER + 1] = build_inv_diag();
+static INV_NM2: [f64; (MAX_FAST_REG_ORDER + 1) * (MAX_FAST_REG_ORDER + 1)] = build_inv_nm2();
+
 /// Evaluate scaled regular solid harmonics `R_n^m(r)` for `0 <= m <= n <= p`.
 ///
 /// Defined by the generating function:
@@ -121,20 +151,39 @@ pub fn eval_regular(r: Vec3, p: usize, out: &mut [Complex]) {
     let xy = Complex::new(r.x, r.y);
 
     out[0] = Complex::new(1.0, 0.0);
-    for m in 1..=p {
-        let prev = out[harmonic_idx(m - 1, m - 1)];
-        out[harmonic_idx(m, m)] = (prev * xy).scale(0.5 / m as f64);
-    }
-
-    for m in 0..=p {
-        if m < p {
-            out[harmonic_idx(m + 1, m)] = out[harmonic_idx(m, m)].scale(r.z);
+    if p <= MAX_FAST_REG_ORDER {
+        for m in 1..=p {
+            let prev = out[harmonic_idx(m - 1, m - 1)];
+            out[harmonic_idx(m, m)] = (prev * xy).scale(INV_DIAG[m]);
         }
-        for n in (m + 2)..=p {
-            let prev1 = out[harmonic_idx(n - 1, m)].scale((2 * n - 1) as f64 * r.z);
-            let prev2 = out[harmonic_idx(n - 2, m)].scale(r2);
-            let inv = 1.0 / ((n * n - m * m) as f64);
-            out[harmonic_idx(n, m)] = (prev1 - prev2).scale(inv);
+
+        for m in 0..=p {
+            if m < p {
+                out[harmonic_idx(m + 1, m)] = out[harmonic_idx(m, m)].scale(r.z);
+            }
+            for n in (m + 2)..=p {
+                let prev1 = out[harmonic_idx(n - 1, m)].scale((2 * n - 1) as f64 * r.z);
+                let prev2 = out[harmonic_idx(n - 2, m)].scale(r2);
+                let inv = INV_NM2[n * (MAX_FAST_REG_ORDER + 1) + m];
+                out[harmonic_idx(n, m)] = (prev1 - prev2).scale(inv);
+            }
+        }
+    } else {
+        for m in 1..=p {
+            let prev = out[harmonic_idx(m - 1, m - 1)];
+            out[harmonic_idx(m, m)] = (prev * xy).scale(0.5 / m as f64);
+        }
+
+        for m in 0..=p {
+            if m < p {
+                out[harmonic_idx(m + 1, m)] = out[harmonic_idx(m, m)].scale(r.z);
+            }
+            for n in (m + 2)..=p {
+                let prev1 = out[harmonic_idx(n - 1, m)].scale((2 * n - 1) as f64 * r.z);
+                let prev2 = out[harmonic_idx(n - 2, m)].scale(r2);
+                let inv = 1.0 / ((n * n - m * m) as f64);
+                out[harmonic_idx(n, m)] = (prev1 - prev2).scale(inv);
+            }
         }
     }
 }
@@ -359,25 +408,38 @@ pub fn l2p_eval(
         }
     }
 
-    // Gradient using exact regular-harmonic derivative identities:
+    // Gradient using exact regular-harmonic derivative identities + conjugate symmetry:
     //   dR_n^m/dz = R_{n-1}^m
     //   dR_n^m/dx = (1/2) (R_{n-1}^{m-1} - R_{n-1}^{m+1})
     //   dR_n^m/dy = (i/2) (R_{n-1}^{m-1} + R_{n-1}^{m+1})
+    // Using conjugate symmetry: term(-q) == term(+q) for real outputs gx, gy, gz.
     let mut gx = 0.0;
     let mut gy = 0.0;
     let mut gz = 0.0;
     for k in 0..p {
-        let k_i = k as isize;
-        for q in -k_i..=k_i {
-            let r = harmonic_get(scratch_reg, k, q);
-            let l0 = harmonic_get(local, k + 1, q);
-            let lp = harmonic_get(local, k + 1, q + 1);
-            let lm = harmonic_get(local, k + 1, q - 1);
+        // q = 0 term (lp = L_{k+1}^1, lm = -conj(L_{k+1}^1), r = R_k^0 is real)
+        let r0 = scratch_reg[harmonic_idx(k, 0)].re;
+        let l0 = local[harmonic_idx(k + 1, 0)].re;
+        let l1 = local[harmonic_idx(k + 1, 1)];
+        gz += r0 * l0;
+        // lp - lm = 2 * Re(l1); lp + lm = 2i * Im(l1)
+        gx += r0 * l1.re;
+        gy -= r0 * l1.im;
 
-            gz += (r * l0).re;
-            gx += 0.5 * (r * (lp - lm)).re;
-            // Re(i * z) = -Im(z)
-            gy -= 0.5 * (r * (lp + lm)).im;
+        // q = 1..=k terms, doubled by conjugate symmetry
+        for q in 1..=k {
+            let r = scratch_reg[harmonic_idx(k, q)];
+            let l0 = local[harmonic_idx(k + 1, q)];
+            let lp = local[harmonic_idx(k + 1, q + 1)];
+            let lm = local[harmonic_idx(k + 1, q - 1)];
+
+            gz += 2.0 * (r.re * l0.re - r.im * l0.im);
+            let diff_re = lp.re - lm.re;
+            let diff_im = lp.im - lm.im;
+            let sum_re = lp.re + lm.re;
+            let sum_im = lp.im + lm.im;
+            gx += r.re * diff_re - r.im * diff_im;
+            gy -= r.re * sum_im + r.im * sum_re;
         }
     }
 

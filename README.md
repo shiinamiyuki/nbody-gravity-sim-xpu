@@ -30,6 +30,11 @@ cargo run --release -- compare 20000 0.0
 # Compare CUDA GPU solvers across fp64, df32 (double-fp32), and fp32
 cargo run --release --features cuda -- compare-gpu 50000 0.0
 
+# Run large-scale CUDA benchmarks (Direct, BH, FMM up to 2M particles + phase breakdown)
+cargo bench --features cuda --bench cuda_bench
+# Target a single solver/size with per-phase timing breakdown (or profile under Nsight Compute `ncu`):
+cargo bench --features cuda --bench cuda_bench -- --only bh-df32 --n 1000000 --profile
+
 # Run a 100,000-particle colliding disk-galaxy merger on GPU (auto df32 on GeForce)
 cargo run --release --features cuda -- run gpu-bh 100000 1200 0.02 collide_100k.nbody collide 4
 

@@ -7,7 +7,8 @@ pub mod fmm;
 pub use barnes_hut::BarnesHutSolver;
 #[cfg(feature = "cuda")]
 pub use cuda::{
-    CudaRuntime, GpuBarnesHutSolver, GpuDeviceInfo, GpuDirectSolver, GpuFmmSolver, GpuPrecision,
+    CudaRuntime, GpuBarnesHutSolver, GpuDeviceInfo, GpuDirectSolver, GpuFmmSolver,
+    GpuPhaseTimings, GpuPrecision,
 };
 pub use direct::DirectSolver;
 pub use fmm::FmmSolver;

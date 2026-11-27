@@ -10,3 +10,8 @@ cuda = ["dep:cudarc"]
 [dependencies]
 rayon = "1"
 cudarc = { version = "0.19", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "fallback-dynamic-loading", "cuda-12080"] }
+
+[[bench]]
+name = "cuda_bench"
+harness = false
+required-features = ["cuda"]
