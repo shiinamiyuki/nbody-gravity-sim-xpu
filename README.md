@@ -1,6 +1,6 @@
 # Educational High-Performance N-Body Gravity Simulator
 
-A clean, readable, high-performance 3D N-Body gravity simulator written in Rust (`rayon` multi-threaded CPU, with future `cudarc` + double-fp32 GPU support) paired with a zero-dependency WebGL2 HTML visualizer.
+A clean, readable, high-performance 3D N-Body gravity simulator written in Rust (`rayon` multi-threaded CPU + `cudarc` CUDA GPU with double-fp32 emulation) paired with a zero-dependency WebGL2 HTML visualizer.
 
 ## Features
 

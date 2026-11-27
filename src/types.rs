@@ -129,7 +129,7 @@ impl Body {
 /// Structure-of-Arrays (SoA) particle storage.
 ///
 /// SoA enables CPU SIMD auto-vectorization in inner loops and maps cleanly
-/// to coalesced memory accesses for future CUDA kernels.
+/// to coalesced memory accesses for CUDA kernels.
 #[derive(Debug, Clone, Default)]
 pub struct Particles {
     pub x: Vec<f64>,
@@ -438,7 +438,7 @@ impl AccuracyMetrics {
     }
 }
 
-/// Unified interface implemented by all gravity solvers (Direct, Barnes-Hut, FMM, future CUDA).
+/// Unified interface implemented by all gravity solvers (Direct, Barnes-Hut, FMM, CUDA).
 pub trait GravitySolver: Send + Sync {
     fn name(&self) -> &'static str;
     fn compute_forces(&self, particles: &Particles, params: &SimParams) -> ForceResult;

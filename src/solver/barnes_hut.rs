@@ -1,6 +1,6 @@
 use rayon::prelude::*;
 
-use crate::octree::{NO_CHILD, Octree};
+use crate::octree::{MAX_TRAVERSAL_STACK, NO_CHILD, Octree};
 use crate::parallel::run_in_pool;
 use crate::types::{ForceResult, GravitySolver, Particles, SimParams};
 
@@ -88,8 +88,8 @@ impl GravitySolver for BarnesHutSolver {
                     let mut az = 0.0;
                     let mut pot = 0.0;
 
-                    // Fixed-size iterative traversal stack (depth <= 32, <= 7 * 32 + 1 entries).
-                    let mut stack = [0u32; 256];
+                    // Fixed-size iterative traversal stack bounded by `MAX_TRAVERSAL_STACK`.
+                    let mut stack = [0u32; MAX_TRAVERSAL_STACK];
                     let mut sp = 1usize;
 
                     while sp > 0 {

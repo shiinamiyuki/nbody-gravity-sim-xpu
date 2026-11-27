@@ -28,6 +28,7 @@ pub struct BinaryTrajectoryWriter {
     writer: BufWriter<File>,
     n_particles: usize,
     frames_written: u64,
+    frame_buf: Vec<u8>,
 }
 
 impl BinaryTrajectoryWriter {
@@ -37,7 +38,7 @@ impl BinaryTrajectoryWriter {
         expected_frames: u64,
     ) -> io::Result<Self> {
         let file = File::create(path)?;
-        let mut writer = BufWriter::new(file);
+        let mut writer = BufWriter::with_capacity(1 << 20, file);
         writer.write_all(NBODY_MAGIC)?;
         writer.write_all(&NBODY_VERSION.to_le_bytes())?;
         writer.write_all(&(n_particles as u64).to_le_bytes())?;
@@ -46,26 +47,47 @@ impl BinaryTrajectoryWriter {
             writer,
             n_particles,
             frames_written: 0,
+            frame_buf: Vec::with_capacity(32 + n_particles * 16),
         })
     }
 
     pub fn write_frame(&mut self, diag: &SimDiagnostics, particles: &Particles) -> io::Result<()> {
-        assert_eq!(particles.len(), self.n_particles);
-        self.writer.write_all(&diag.time.to_le_bytes())?;
-        self.writer.write_all(&diag.kinetic_energy.to_le_bytes())?;
-        self.writer.write_all(&diag.potential_energy.to_le_bytes())?;
-        self.writer.write_all(&diag.total_energy.to_le_bytes())?;
+        if particles.len() != self.n_particles {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "particle count mismatch: expected {}, got {}",
+                    self.n_particles,
+                    particles.len()
+                ),
+            ));
+        }
+
+        self.frame_buf.clear();
+        self.frame_buf.extend_from_slice(&diag.time.to_le_bytes());
+        self.frame_buf
+            .extend_from_slice(&diag.kinetic_energy.to_le_bytes());
+        self.frame_buf
+            .extend_from_slice(&diag.potential_energy.to_le_bytes());
+        self.frame_buf
+            .extend_from_slice(&diag.total_energy.to_le_bytes());
 
         for i in 0..self.n_particles {
-            let speed = (particles.vx[i] * particles.vx[i]
-                + particles.vy[i] * particles.vy[i]
-                + particles.vz[i] * particles.vz[i])
-                .sqrt();
-            self.writer.write_all(&(particles.x[i] as f32).to_le_bytes())?;
-            self.writer.write_all(&(particles.y[i] as f32).to_le_bytes())?;
-            self.writer.write_all(&(particles.z[i] as f32).to_le_bytes())?;
-            self.writer.write_all(&(speed as f32).to_le_bytes())?;
+            let vx = particles.vx[i];
+            let vy = particles.vy[i];
+            let vz = particles.vz[i];
+            let speed = (vx * vx + vy * vy + vz * vz).sqrt();
+            self.frame_buf
+                .extend_from_slice(&(particles.x[i] as f32).to_le_bytes());
+            self.frame_buf
+                .extend_from_slice(&(particles.y[i] as f32).to_le_bytes());
+            self.frame_buf
+                .extend_from_slice(&(particles.z[i] as f32).to_le_bytes());
+            self.frame_buf
+                .extend_from_slice(&(speed as f32).to_le_bytes());
         }
+
+        self.writer.write_all(&self.frame_buf)?;
         self.frames_written += 1;
         Ok(())
     }

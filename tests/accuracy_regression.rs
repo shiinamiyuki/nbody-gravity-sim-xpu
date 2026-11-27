@@ -774,3 +774,73 @@ fn binary_trajectory_export_v2_round_trip() {
     assert!((x0 - sim.particles.x[0] as f32).abs() < 1e-6);
     assert!((s0 - expected_s0).abs() < 1e-6);
 }
+
+// ============================================================================
+// 8. Large-Scale Parallel Octree & Initial Condition Regression Tests
+// ============================================================================
+
+#[test]
+fn octree_parallel_build_large_matches_bh_and_fmm() {
+    use nbody_gravity_sim::octree::Octree;
+
+    let n = 20_000;
+    let particles = ic::plummer_sphere(n, 1.0, 1.0, 1.0, 9001);
+    let tree = Octree::build(&particles, 32);
+
+    assert_eq!(tree.perm.len(), n);
+    let mut seen = vec![false; n];
+    for &idx in &tree.perm {
+        assert!(!seen[idx], "duplicate particle index in octree perm: {idx}");
+        seen[idx] = true;
+    }
+    assert_eq!(tree.nodes[0].start, 0);
+    assert_eq!(tree.nodes[0].end, n);
+    assert_eq!(tree.nodes[0].subtree_end, tree.nodes.len());
+
+    let params = SimParams {
+        g: 1.0,
+        softening: 0.05,
+        num_threads: None,
+    };
+    let bh = BarnesHutSolver::new(0.4).compute_forces(&particles, &params);
+    let fmm = FmmSolver::new(6, 0.5).compute_forces(&particles, &params);
+
+    for i in 0..n {
+        assert!(bh.ax[i].is_finite() && bh.potential[i].is_finite());
+        assert!(fmm.ax[i].is_finite() && fmm.potential[i].is_finite());
+    }
+    let diff = AccuracyMetrics::compute(&bh, &fmm);
+    assert!(
+        diff.l2_force_rel < 1e-2 && diff.l2_pot_rel < 2e-3,
+        "Parallel octree BH vs FMM mismatch: {diff:?}"
+    );
+}
+
+#[test]
+fn disk_galaxy_bulge_has_no_outer_shell_pileup() {
+    let n = 4000;
+    let disk_radius = 1.8;
+    let gal = ic::disk_galaxy(n, 1.0, disk_radius, 1.0, 0.06, 42);
+    let n_bulge = ((n as f64) * 0.30).round() as usize;
+
+    let r_lim = 0.85 * disk_radius;
+    let mut shell_count = 0usize;
+    let mut inner_band_count = 0usize;
+    for i in 0..n_bulge {
+        let r = gal.pos(i).norm();
+        // Allow tiny COM recentering shift.
+        assert!(
+            r <= r_lim + 0.05,
+            "bulge particle {i} exceeds truncation radius: r={r}, r_lim={r_lim}"
+        );
+        if r >= r_lim - 0.02 && r <= r_lim + 0.02 {
+            shell_count += 1;
+        } else if r >= 0.5 * r_lim && r <= 0.7 * r_lim {
+            inner_band_count += 1;
+        }
+    }
+    assert!(
+        shell_count < inner_band_count,
+        "outer bulge shell pileup detected: shell={shell_count}, inner_band={inner_band_count}"
+    );
+}

@@ -104,12 +104,16 @@ pub fn uniform_cube(n: usize, half_extent: f64, total_mass: f64, seed: u64) -> P
     p
 }
 
-/// Self-gravitating Plummer sphere in dynamical (virial) equilibrium (Aarseth, Henon & Wielen 1974).
-///
-/// Density profile: `rho(r) = (3 M / (4 pi a^3)) (1 + r^2 / a^2)^(-5/2)`.
-/// Here `a` is the Plummer scale radius, `total_mass` is `M`, and `g` is the gravitational constant.
-/// Positions are clamped to `r <= r_max` (default `20 * a`) to avoid extreme outliers.
-pub fn plummer_sphere(n: usize, total_mass: f64, scale_radius: f64, g: f64, seed: u64) -> Particles {
+/// Self-gravitating Plummer sphere in dynamical (virial) equilibrium (Aarseth, Henon & Wielen 1974),
+/// truncated cleanly at `max_radius` by inverse CDF sampling.
+pub fn plummer_sphere_truncated(
+    n: usize,
+    total_mass: f64,
+    scale_radius: f64,
+    max_radius: f64,
+    g: f64,
+    seed: u64,
+) -> Particles {
     let mut rng = Rng::new(seed);
     let mut p = Particles::with_capacity(n);
     if n == 0 {
@@ -117,7 +121,7 @@ pub fn plummer_sphere(n: usize, total_mass: f64, scale_radius: f64, g: f64, seed
     }
 
     let m = total_mass / n as f64;
-    let r_max = 20.0 * scale_radius;
+    let r_max = max_radius.max(1e-12);
     // Maximum CDF value corresponding to r_max so inverse sampling stays within r_max.
     let u_max = (1.0 + (scale_radius / r_max).powi(2)).powf(-1.5);
 
@@ -147,8 +151,18 @@ pub fn plummer_sphere(n: usize, total_mass: f64, scale_radius: f64, g: f64, seed
     p
 }
 
+/// Self-gravitating Plummer sphere in dynamical (virial) equilibrium (Aarseth, Henon & Wielen 1974).
+///
+/// Density profile: `rho(r) = (3 M / (4 pi a^3)) (1 + r^2 / a^2)^(-5/2)`.
+/// Here `a` is the Plummer scale radius, `total_mass` is `M`, and `g` is the gravitational constant.
+/// Positions are sampled within `r <= 20 * a` to avoid extreme outliers.
+pub fn plummer_sphere(n: usize, total_mass: f64, scale_radius: f64, g: f64, seed: u64) -> Particles {
+    plummer_sphere_truncated(n, total_mass, scale_radius, 20.0 * scale_radius, g, seed)
+}
+
 /// Two Plummer clusters separated by `separation`, approaching with impact parameter `impact`
 /// and relative velocity `rel_speed` — ideal for testing adaptive multi-scale octrees.
+#[allow(clippy::too_many_arguments)]
 pub fn colliding_plummer_clusters(
     n_per_cluster: usize,
     cluster_mass: f64,
@@ -209,18 +223,19 @@ pub fn disk_galaxy(
     let bulge_mass = if n_disk > 0 { 0.55 * total_mass } else { total_mass };
     let disk_mass = total_mass - bulge_mass;
 
-    // 1. Compact virialized Plummer bulge/core.
+    // 1. Compact virialized Plummer bulge/core (sampled cleanly within 0.85 * disk_radius).
     let bulge_scale = 0.22 * disk_radius;
-    let bulge = plummer_sphere(n_bulge, bulge_mass, bulge_scale, g, seed);
+    let bulge = plummer_sphere_truncated(
+        n_bulge,
+        bulge_mass,
+        bulge_scale,
+        0.85 * disk_radius,
+        g,
+        seed,
+    );
     let mut p = Particles::with_capacity(n);
     for i in 0..bulge.len() {
-        // Keep core compact by clamping extreme Plummer outliers.
-        let mut pos = bulge.pos(i);
-        let r = pos.norm();
-        if r > 0.85 * disk_radius {
-            pos = pos * ((0.85 * disk_radius) / r);
-        }
-        p.push(Body::new(pos, bulge.vel(i), bulge.mass[i]));
+        p.push(Body::new(bulge.pos(i), bulge.vel(i), bulge.mass[i]));
     }
 
     // 2. Thin exponential stellar disk (positions first, velocities from exact radial gravity).
@@ -320,7 +335,7 @@ pub fn colliding_disk_galaxies(
     let scale = disk_radius / 1.8;
     let vel_scale = (g * galaxy_mass / scale).sqrt();
 
-    let offset1 = Vec3::new(-2.8 * scale, -1.0 * scale, 0.0);
+    let offset1 = Vec3::new(-2.8 * scale, -scale, 0.0);
     let offset2 = Vec3::new(2.8 * scale, 1.0 * scale, 0.0);
     let v1 = Vec3::new(0.18 * vel_scale, -0.09 * vel_scale, 0.0);
     let v2 = Vec3::new(-0.18 * vel_scale, 0.09 * vel_scale, 0.0);

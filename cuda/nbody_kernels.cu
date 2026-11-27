@@ -9,6 +9,8 @@
 // =============================================================================
 
 #define TILE_SIZE 256
+#define BH_BLOCK_SIZE 256
+#define BH_WARPS_PER_BLOCK (BH_BLOCK_SIZE / 32)
 #define BH_STACK_SIZE 256
 #define MAX_IRR_HALF 231  // (2 * 10 + 1) * (2 * 10 + 2) / 2
 #define MAX_IRR_FULL 441  // (2 * 10 + 1)^2
@@ -221,75 +223,120 @@ __device__ __forceinline__ void barnes_hut_impl(
     T g,
     T eps2
 ) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
+    __shared__ int s_nid[BH_WARPS_PER_BLOCK][BH_STACK_SIZE];
+    __shared__ unsigned int s_mask[BH_WARPS_PER_BLOCK][BH_STACK_SIZE];
 
-    T xi = px[i], yi = py[i], zi = pz[i];
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    bool active = (i < n);
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    unsigned int lane_bit = 1u << lane;
+    unsigned int active_mask = __ballot_sync(0xffffffffu, active);
+    if (active_mask == 0u) return;
+
+    T xi = active ? px[i] : T(0.0f);
+    T yi = active ? py[i] : T(0.0f);
+    T zi = active ? pz[i] : T(0.0f);
     T ax = T(0.0f), ay = T(0.0f), az = T(0.0f), pot = T(0.0f);
 
-    int stack[BH_STACK_SIZE];
-    int sp = 0;
-    stack[sp++] = 0;
+    int* w_nid = s_nid[warp_id];
+    unsigned int* w_mask = s_mask[warp_id];
+    int sp = 1;
+    if (lane == 0) {
+        w_nid[0] = 0;
+        w_mask[0] = active_mask;
+    }
+    __syncwarp();
 
     while (sp > 0) {
-        int nid = stack[--sp];
+        sp--;
+        int nid = w_nid[sp];
+        unsigned int mask = w_mask[sp];
+        bool participating = (mask & lane_bit) != 0u;
+
         int start = node_start[nid];
         int end = node_end[nid];
 
         if (node_is_leaf[nid]) {
-            for (int j = start; j < end; ++j) {
-                if (j == i) continue;
-                T dx = px[j] - xi;
-                T dy = py[j] - yi;
-                T dz = pz[j] - zi;
-                T r2 = dx * dx + dy * dy + dz * dz + eps2;
-                T inv_r = scalar_rsqrt(r2);
-                T m_inv_r = pm[j] * inv_r;
-                T factor = m_inv_r * (inv_r * inv_r);
-                ax += dx * factor;
-                ay += dy * factor;
-                az += dz * factor;
-                pot -= m_inv_r;
+            if (participating) {
+                for (int j = start; j < end; ++j) {
+                    if (j == i) continue;
+                    T dx = px[j] - xi;
+                    T dy = py[j] - yi;
+                    T dz = pz[j] - zi;
+                    T r2 = dx * dx + dy * dy + dz * dz + eps2;
+                    T inv_r = scalar_rsqrt(r2);
+                    T m_inv_r = pm[j] * inv_r;
+                    T factor = m_inv_r * (inv_r * inv_r);
+                    ax += dx * factor;
+                    ay += dy * factor;
+                    az += dz * factor;
+                    pot -= m_inv_r;
+                }
             }
             continue;
         }
 
-        if (!(i >= start && i < end)) {
-            T dx = com_x[nid] - xi;
-            T dy = com_y[nid] - yi;
-            T dz = com_z[nid] - zi;
-            float d2_approx = scalar_to_float(dx) * scalar_to_float(dx)
-                            + scalar_to_float(dy) * scalar_to_float(dy)
-                            + scalar_to_float(dz) * scalar_to_float(dz);
-            // Fast approximate reject before computing full df32 dist2, exact check for double.
-            bool accept = (sizeof(MacT) == sizeof(double))
-                ? bh_accept(node_size2[nid], theta2, dx * dx + dy * dy + dz * dz)
-                : ((float)node_size2[nid] < (float)theta2 * d2_approx);
-            if (accept) {
-                T r2 = dx * dx + dy * dy + dz * dz + eps2;
-                T inv_r = scalar_rsqrt(r2);
-                T m_inv_r = node_mass[nid] * inv_r;
-                T factor = m_inv_r * (inv_r * inv_r);
-                ax += dx * factor;
-                ay += dy * factor;
-                az += dz * factor;
-                pot -= m_inv_r;
-                continue;
+        bool need_open = false;
+        if (participating) {
+            if (i >= start && i < end) {
+                need_open = true;
+            } else {
+                T dx = com_x[nid] - xi;
+                T dy = com_y[nid] - yi;
+                T dz = com_z[nid] - zi;
+                bool accept;
+                T d2;
+                if (sizeof(MacT) == sizeof(double)) {
+                    d2 = dx * dx + dy * dy + dz * dz;
+                    accept = bh_accept(node_size2[nid], theta2, d2);
+                } else {
+                    float d2_approx = scalar_to_float(dx) * scalar_to_float(dx)
+                                    + scalar_to_float(dy) * scalar_to_float(dy)
+                                    + scalar_to_float(dz) * scalar_to_float(dz);
+                    accept = ((float)node_size2[nid] < (float)theta2 * d2_approx);
+                }
+                if (accept) {
+                    T r2 = (sizeof(MacT) == sizeof(double))
+                        ? (d2 + eps2)
+                        : (dx * dx + dy * dy + dz * dz + eps2);
+                    T inv_r = scalar_rsqrt(r2);
+                    T m_inv_r = node_mass[nid] * inv_r;
+                    T factor = m_inv_r * (inv_r * inv_r);
+                    ax += dx * factor;
+                    ay += dy * factor;
+                    az += dz * factor;
+                    pot -= m_inv_r;
+                } else {
+                    need_open = true;
+                }
             }
         }
 
-        int base = nid * 8;
-        #pragma unroll
-        for (int c = 0; c < 8; ++c) {
-            int child = node_children[base + c];
-            if (child >= 0) stack[sp++] = child;
+        unsigned int child_mask = __ballot_sync(0xffffffffu, need_open);
+        if (child_mask != 0u) {
+            long long base = (long long)nid * 8;
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                int child = node_children[base + c];
+                if (child >= 0) {
+                    if (lane == 0) {
+                        w_nid[sp] = child;
+                        w_mask[sp] = child_mask;
+                    }
+                    sp++;
+                }
+            }
+            __syncwarp();
         }
     }
 
-    out_ax[i] = g * ax;
-    out_ay[i] = g * ay;
-    out_az[i] = g * az;
-    out_pot[i] = g * pot;
+    if (active) {
+        out_ax[i] = g * ax;
+        out_ay[i] = g * ay;
+        out_az[i] = g * az;
+        out_pot[i] = g * pot;
+    }
 }
 
 // =============================================================================
@@ -303,7 +350,7 @@ __device__ __forceinline__ void fmm_p2p_impl(
     const T* __restrict__ pz,
     const T* __restrict__ pm,
     const int* __restrict__ particle_leaf_idx,
-    const int* __restrict__ p2p_offsets,
+    const long long* __restrict__ p2p_offsets,
     const int* __restrict__ p2p_src_start,
     const int* __restrict__ p2p_src_end,
     T* __restrict__ out_ax,
@@ -321,10 +368,10 @@ __device__ __forceinline__ void fmm_p2p_impl(
     T ax = T(0.0f), ay = T(0.0f), az = T(0.0f), pot = T(0.0f);
 
     int leaf = particle_leaf_idx[i];
-    int beg = p2p_offsets[leaf];
-    int finish = p2p_offsets[leaf + 1];
+    long long beg = p2p_offsets[leaf];
+    long long finish = p2p_offsets[leaf + 1];
 
-    for (int e = beg; e < finish; ++e) {
+    for (long long e = beg; e < finish; ++e) {
         int s0 = p2p_src_start[e];
         int s1 = p2p_src_end[e];
         for (int j = s0; j < s1; ++j) {
@@ -369,9 +416,11 @@ __device__ __forceinline__ void fmm_m2l_impl(
     const T* __restrict__ center_x,
     const T* __restrict__ center_y,
     const T* __restrict__ center_z,
+    const T* __restrict__ r_src_norm,
+    const T* __restrict__ r_tgt_norm,
     const T* __restrict__ m_full_re,
     const T* __restrict__ m_full_im,
-    const int* __restrict__ m2l_offsets,
+    const long long* __restrict__ m2l_offsets,
     const int* __restrict__ m2l_sources,
     T* __restrict__ l_half_re,
     T* __restrict__ l_half_im,
@@ -384,14 +433,16 @@ __device__ __forceinline__ void fmm_m2l_impl(
     int nc = ((p + 1) * (p + 2)) / 2;
     int nf = (p + 1) * (p + 1);
     int deg2 = 2 * p;
+    int nhalf = ((deg2 + 1) * (deg2 + 2)) / 2;
     int tid = threadIdx.x;
 
-    int beg = m2l_offsets[tgt];
-    int end = m2l_offsets[tgt + 1];
+    long long beg = m2l_offsets[tgt];
+    long long end = m2l_offsets[tgt + 1];
     if (beg == end) {
         if (tid < nc) {
-            l_half_re[tgt * nc + tid] = T(0.0f);
-            l_half_im[tgt * nc + tid] = T(0.0f);
+            long long out_idx = (long long)tgt * nc + tid;
+            l_half_re[out_idx] = T(0.0f);
+            l_half_im[out_idx] = T(0.0f);
         }
         return;
     }
@@ -400,95 +451,131 @@ __device__ __forceinline__ void fmm_m2l_impl(
     __shared__ T s_half_im[MAX_IRR_HALF];
     __shared__ T s_irr_re[MAX_IRR_FULL];
     __shared__ T s_irr_im[MAX_IRR_FULL];
+    __shared__ T s_yz, s_inv_d, s_alpha_src, s_alpha_tgt;
 
     int l = 0, q = 0;
     if (tid < nc) decode_lq(tid, &l, &q);
     float sign = (l & 1) ? -1.0f : 1.0f;
 
     T tx = center_x[tgt], ty = center_y[tgt], tz = center_z[tgt];
+    T r_t = r_tgt_norm[tgt];
     T acc_re = T(0.0f), acc_im = T(0.0f);
 
-    for (int e = beg; e < end; ++e) {
+    for (long long e = beg; e < end; ++e) {
         int src = m2l_sources[e];
         if (tid == 0) {
             T yx = tx - center_x[src];
             T yy = ty - center_y[src];
             T yz = tz - center_z[src];
             T r2 = yx * yx + yy * yy + yz * yz;
-            T inv_r2 = scalar_rcp(r2);
-            T inv_r = scalar_rsqrt(r2);
-            T xy_re = yx * inv_r2;
-            T xy_im = yy * inv_r2;
+            T inv_d = scalar_rsqrt(r2);
+            T ux = yx * inv_d;
+            T uy = yy * inv_d;
+            T uz = yz * inv_d;
 
-            s_half_re[0] = inv_r;
+            s_yz = uz;
+            s_inv_d = inv_d;
+            s_alpha_src = r_src_norm[src] * inv_d;
+            s_alpha_tgt = r_t * inv_d;
+
+            // Evaluate I_m^m(u) on the unit sphere (|u| = 1) to avoid overflow/underflow.
+            s_half_re[0] = T(1.0f);
             s_half_im[0] = T(0.0f);
             for (int m = 1; m <= deg2; ++m) {
                 int prev = h_idx(m - 1, m - 1);
                 T pr = s_half_re[prev], pi = s_half_im[prev];
                 float f = (float)(2 * m - 1);
-                s_half_re[h_idx(m, m)] = (pr * xy_re - pi * xy_im) * f;
-                s_half_im[h_idx(m, m)] = (pr * xy_im + pi * xy_re) * f;
+                s_half_re[h_idx(m, m)] = (pr * ux - pi * uy) * f;
+                s_half_im[h_idx(m, m)] = (pr * uy + pi * ux) * f;
             }
-            for (int m = 0; m <= deg2; ++m) {
-                if (m + 1 <= deg2) {
-                    int base_i = h_idx(m, m);
-                    T c = (yz * (float)(2 * m + 1)) * inv_r2;
-                    s_half_re[h_idx(m + 1, m)] = s_half_re[base_i] * c;
-                    s_half_im[h_idx(m + 1, m)] = s_half_im[base_i] * c;
-                }
-                for (int n = m + 2; n <= deg2; ++n) {
-                    int i1 = h_idx(n - 1, m), i2 = h_idx(n - 2, m);
-                    T c1 = yz * (float)(2 * n - 1);
-                    float c2 = (float)((n - 1) * (n - 1) - m * m);
-                    s_half_re[h_idx(n, m)] = (s_half_re[i1] * c1 - s_half_re[i2] * c2) * inv_r2;
-                    s_half_im[h_idx(n, m)] = (s_half_im[i1] * c1 - s_half_im[i2] * c2) * inv_r2;
-                }
+        }
+        __syncthreads();
+
+        // Parallel vertical recurrence across degree m = 0..2p.
+        if (tid <= deg2) {
+            int m = tid;
+            T uz = s_yz;
+            if (m + 1 <= deg2) {
+                int base_i = h_idx(m, m);
+                T c = uz * (float)(2 * m + 1);
+                s_half_re[h_idx(m + 1, m)] = s_half_re[base_i] * c;
+                s_half_im[h_idx(m + 1, m)] = s_half_im[base_i] * c;
             }
-            // Unpack conj(I_n^m) into full (-n..=n) layout for branchless dot products.
-            for (int n = 0; n <= deg2; ++n) {
-                int row = n * n;
-                s_irr_re[row + n] = s_half_re[h_idx(n, 0)];
-                s_irr_im[row + n] = -s_half_im[h_idx(n, 0)];
-                for (int m = 1; m <= n; ++m) {
-                    int hi = h_idx(n, m);
-                    T cr = s_half_re[hi], ci = s_half_im[hi];
-                    s_irr_re[row + n + m] = cr;
-                    s_irr_im[row + n + m] = -ci;
-                    if (m & 1) {
-                        s_irr_re[row + n - m] = -cr;
-                        s_irr_im[row + n - m] = -ci;
-                    } else {
-                        s_irr_re[row + n - m] = cr;
-                        s_irr_im[row + n - m] = ci;
-                    }
+            for (int n = m + 2; n <= deg2; ++n) {
+                int i1 = h_idx(n - 1, m), i2 = h_idx(n - 2, m);
+                T c1 = uz * (float)(2 * n - 1);
+                float c2 = (float)((n - 1) * (n - 1) - m * m);
+                s_half_re[h_idx(n, m)] = s_half_re[i1] * c1 - s_half_re[i2] * c2;
+                s_half_im[h_idx(n, m)] = s_half_im[i1] * c1 - s_half_im[i2] * c2;
+            }
+        }
+        __syncthreads();
+
+        // Parallel unpack of conj(I_n^m(u)) into full (-n..=n) layout.
+        for (int idx = tid; idx < nhalf; idx += blockDim.x) {
+            int n = 0, m = 0;
+            decode_lq(idx, &n, &m);
+            int row = n * n;
+            T cr = s_half_re[idx], ci = s_half_im[idx];
+            s_irr_re[row + n + m] = cr;
+            s_irr_im[row + n + m] = -ci;
+            if (m > 0) {
+                if (m & 1) {
+                    s_irr_re[row + n - m] = -cr;
+                    s_irr_im[row + n - m] = -ci;
+                } else {
+                    s_irr_re[row + n - m] = cr;
+                    s_irr_im[row + n - m] = ci;
                 }
             }
         }
         __syncthreads();
 
         if (tid < nc) {
-            int m_base = src * nf;
+            T inv_d = s_inv_d;
+            T a_src = s_alpha_src;
+            T a_tgt = s_alpha_tgt;
+
+            T pow_t = T(1.0f);
+            for (int k = 0; k < l; ++k) {
+                pow_t = pow_t * a_tgt;
+            }
+            T scale_l = inv_d * pow_t;
+
+            T pow_s = T(1.0f);
+            T sum_re = T(0.0f), sum_im = T(0.0f);
+            long long m_base = (long long)src * nf;
+
             for (int n = 0; n <= p; ++n) {
                 int nl = n + l;
                 int width = 2 * n + 1;
-                int m_row = m_base + n * n;
+                long long m_row = m_base + n * n;
                 int irr_row = nl * nl + l + q;
+                T row_re = T(0.0f), row_im = T(0.0f);
                 for (int idx = 0; idx < width; ++idx) {
                     T ar = m_full_re[m_row + idx];
                     T ai = m_full_im[m_row + idx];
                     T br = s_irr_re[irr_row + idx];
                     T bi = s_irr_im[irr_row + idx];
-                    acc_re += ar * br - ai * bi;
-                    acc_im += ar * bi + ai * br;
+                    row_re += ar * br - ai * bi;
+                    row_im += ar * bi + ai * br;
+                }
+                sum_re += row_re * pow_s;
+                sum_im += row_im * pow_s;
+                if (n < p) {
+                    pow_s = pow_s * a_src;
                 }
             }
+            acc_re += sum_re * scale_l;
+            acc_im += sum_im * scale_l;
         }
         __syncthreads();
     }
 
     if (tid < nc) {
-        l_half_re[tgt * nc + tid] = acc_re * sign;
-        l_half_im[tgt * nc + tid] = acc_im * sign;
+        long long out_idx = (long long)tgt * nc + tid;
+        l_half_re[out_idx] = acc_re * sign;
+        l_half_im[out_idx] = acc_im * sign;
     }
 }
 
@@ -523,7 +610,7 @@ extern "C" __global__ void barnes_hut_##SUFFIX(                                \
 #define DEFINE_P2P_KERNEL(SUFFIX, T)                                           \
 extern "C" __global__ void fmm_p2p_##SUFFIX(                                   \
     const T* px, const T* py, const T* pz, const T* pm,                        \
-    const int* particle_leaf_idx, const int* p2p_offsets,                      \
+    const int* particle_leaf_idx, const long long* p2p_offsets,                \
     const int* p2p_src_start, const int* p2p_src_end,                          \
     T* out_ax, T* out_ay, T* out_az, T* out_pot, int n, T g, T eps2            \
 ) {                                                                            \
@@ -536,12 +623,14 @@ extern "C" __global__ void fmm_p2p_##SUFFIX(                                   \
 #define DEFINE_M2L_KERNEL(SUFFIX, T)                                           \
 extern "C" __global__ void fmm_m2l_##SUFFIX(                                   \
     const T* center_x, const T* center_y, const T* center_z,                   \
+    const T* r_src_norm, const T* r_tgt_norm,                                  \
     const T* m_full_re, const T* m_full_im,                                    \
-    const int* m2l_offsets, const int* m2l_sources,                            \
+    const long long* m2l_offsets, const int* m2l_sources,                      \
     T* l_half_re, T* l_half_im, int num_nodes, int p                           \
 ) {                                                                            \
     fmm_m2l_impl<T>(                                                           \
-        center_x, center_y, center_z, m_full_re, m_full_im,                    \
+        center_x, center_y, center_z, r_src_norm, r_tgt_norm,                  \
+        m_full_re, m_full_im,                                                  \
         m2l_offsets, m2l_sources, l_half_re, l_half_im, num_nodes, p           \
     );                                                                         \
 }

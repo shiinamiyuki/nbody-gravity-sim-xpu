@@ -241,3 +241,119 @@ fn cuda_integrator_plummer_conservation_df32() {
         "GPU FMM df32 40-step trajectory drift vs CPU Direct too high: {rms_fmm:e}"
     );
 }
+
+#[test]
+fn cuda_fmm_multiscale_extreme_scale_no_overflow() {
+    let rt = shared_cuda_runtime();
+    let params = SimParams {
+        g: 1.0,
+        softening: 0.0,
+        num_threads: None,
+    };
+
+    for &(scale_radius, order) in &[(1e-3, 6usize), (1e-3, 10usize), (1e6, 6usize)] {
+        let particles = ic::plummer_sphere(800, 1.0, scale_radius, 1.0, 123);
+        let cpu_direct = DirectSolver::new().compute_forces(&particles, &params);
+
+        for &prec in &[GpuPrecision::DoubleFp32, GpuPrecision::Fp32] {
+            let gpu_fmm = GpuFmmSolver::new(rt.clone(), order, 0.5, prec)
+                .with_max_leaf_size(32)
+                .compute_forces(&particles, &params);
+
+            for i in 0..particles.len() {
+                assert!(
+                    gpu_fmm.ax[i].is_finite()
+                        && gpu_fmm.ay[i].is_finite()
+                        && gpu_fmm.az[i].is_finite()
+                        && gpu_fmm.potential[i].is_finite(),
+                    "non-finite output at scale={scale_radius}, order={order}, prec={prec:?}"
+                );
+            }
+
+            let m = AccuracyMetrics::compute(&gpu_fmm, &cpu_direct);
+            let max_l2_f = match (prec, order) {
+                (GpuPrecision::DoubleFp32, 10) => 1e-5,
+                (GpuPrecision::DoubleFp32, _) => 5e-4,
+                (GpuPrecision::Fp32, _) => 2e-3,
+                _ => 5e-4,
+            };
+            assert!(
+                m.l2_force_rel < max_l2_f && m.l2_pot_rel < max_l2_f,
+                "Extreme scale FMM mismatch (scale={scale_radius}, p={order}, {prec:?}): {m:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cuda_barnes_hut_warp_stack_non_warp_multiple() {
+    let rt = shared_cuda_runtime();
+    let particles = ic::plummer_sphere(1501, 1.0, 1.0, 1.0, 555);
+    let params = SimParams {
+        g: 1.0,
+        softening: 0.05,
+        num_threads: None,
+    };
+
+    let cpu_bh = BarnesHutSolver::new(0.5)
+        .with_max_leaf_size(32)
+        .compute_forces(&particles, &params);
+
+    let gpu_64 = GpuBarnesHutSolver::new(rt.clone(), 0.5, GpuPrecision::Fp64)
+        .with_max_leaf_size(32)
+        .compute_forces(&particles, &params);
+    let gpu_df = GpuBarnesHutSolver::new(rt.clone(), 0.5, GpuPrecision::DoubleFp32)
+        .with_max_leaf_size(32)
+        .compute_forces(&particles, &params);
+    let gpu_32 = GpuBarnesHutSolver::new(rt, 0.5, GpuPrecision::Fp32)
+        .with_max_leaf_size(32)
+        .compute_forces(&particles, &params);
+
+    let m64 = AccuracyMetrics::compute(&gpu_64, &cpu_bh);
+    let mdf = AccuracyMetrics::compute(&gpu_df, &cpu_bh);
+    let m32 = AccuracyMetrics::compute(&gpu_32, &cpu_bh);
+
+    assert!(
+        m64.max_force_rel < 1e-12 && m64.max_pot_rel < 1e-12,
+        "Warp-stack BH fp64 parity failed: {m64:?}"
+    );
+    assert!(
+        mdf.l2_force_rel < 1e-6 && mdf.l2_pot_rel < 1e-6,
+        "Warp-stack BH df32 accuracy failed: {mdf:?}"
+    );
+    assert!(
+        m32.l2_force_rel < 5e-5 && m32.l2_pot_rel < 5e-5,
+        "Warp-stack BH fp32 accuracy failed: {m32:?}"
+    );
+}
+
+#[test]
+fn cuda_solver_buffer_reuse_across_varying_sizes() {
+    let rt = shared_cuda_runtime();
+    let params = SimParams {
+        g: 1.0,
+        softening: 0.05,
+        num_threads: None,
+    };
+
+    let direct = GpuDirectSolver::new(rt.clone(), GpuPrecision::DoubleFp32);
+    let bh = GpuBarnesHutSolver::new(rt.clone(), 0.4, GpuPrecision::DoubleFp32);
+    let fmm = GpuFmmSolver::new(rt, 6, 0.5, GpuPrecision::DoubleFp32);
+
+    for (idx, &n) in [200usize, 1000, 300].iter().enumerate() {
+        let particles = ic::plummer_sphere(n, 1.0, 1.0, 1.0, 700 + idx as u64);
+        let cpu_ref = DirectSolver::new().compute_forces(&particles, &params);
+
+        let r_d = direct.compute_forces(&particles, &params);
+        let r_b = bh.compute_forces(&particles, &params);
+        let r_f = fmm.compute_forces(&particles, &params);
+
+        let md = AccuracyMetrics::compute(&r_d, &cpu_ref);
+        let mb = AccuracyMetrics::compute(&r_b, &cpu_ref);
+        let mf = AccuracyMetrics::compute(&r_f, &cpu_ref);
+
+        assert!(md.max_force_rel < 5e-11, "Direct reuse n={n}: {md:?}");
+        assert!(mb.l2_force_rel < 1.5e-2, "BH reuse n={n}: {mb:?}");
+        assert!(mf.l2_force_rel < 5e-4, "FMM reuse n={n}: {mf:?}");
+    }
+}

@@ -1,4 +1,9 @@
+use rayon::prelude::*;
+
+use crate::parallel::run_in_pool;
 use crate::types::{ForceResult, GravitySolver, Particles, SimParams, Vec3};
+
+const PARALLEL_STEP_THRESHOLD: usize = 16_384;
 
 /// Conservation diagnostics recorded at a simulation instant.
 #[derive(Debug, Clone, Copy)]
@@ -48,28 +53,73 @@ impl<S: GravitySolver> Simulation<S> {
         let n = self.particles.len();
 
         // 1. Half-kick + 2. Full-drift
-        for i in 0..n {
-            let vx_half = self.particles.vx[i] + half_dt * self.forces.ax[i];
-            let vy_half = self.particles.vy[i] + half_dt * self.forces.ay[i];
-            let vz_half = self.particles.vz[i] + half_dt * self.forces.az[i];
+        if n >= PARALLEL_STEP_THRESHOLD {
+            run_in_pool(self.params.num_threads, || {
+                let p = &mut self.particles;
+                let f = &self.forces;
+                p.x.par_iter_mut()
+                    .zip(p.y.par_iter_mut())
+                    .zip(p.z.par_iter_mut())
+                    .zip(p.vx.par_iter_mut())
+                    .zip(p.vy.par_iter_mut())
+                    .zip(p.vz.par_iter_mut())
+                    .zip(f.ax.par_iter())
+                    .zip(f.ay.par_iter())
+                    .zip(f.az.par_iter())
+                    .for_each(|((((((((x, y), z), vx), vy), vz), &ax), &ay), &az)| {
+                        let vx_half = *vx + half_dt * ax;
+                        let vy_half = *vy + half_dt * ay;
+                        let vz_half = *vz + half_dt * az;
+                        *x += dt * vx_half;
+                        *y += dt * vy_half;
+                        *z += dt * vz_half;
+                        *vx = vx_half;
+                        *vy = vy_half;
+                        *vz = vz_half;
+                    });
+            });
+        } else {
+            for i in 0..n {
+                let vx_half = self.particles.vx[i] + half_dt * self.forces.ax[i];
+                let vy_half = self.particles.vy[i] + half_dt * self.forces.ay[i];
+                let vz_half = self.particles.vz[i] + half_dt * self.forces.az[i];
 
-            self.particles.x[i] += dt * vx_half;
-            self.particles.y[i] += dt * vy_half;
-            self.particles.z[i] += dt * vz_half;
+                self.particles.x[i] += dt * vx_half;
+                self.particles.y[i] += dt * vy_half;
+                self.particles.z[i] += dt * vz_half;
 
-            self.particles.vx[i] = vx_half;
-            self.particles.vy[i] = vy_half;
-            self.particles.vz[i] = vz_half;
+                self.particles.vx[i] = vx_half;
+                self.particles.vy[i] = vy_half;
+                self.particles.vz[i] = vz_half;
+            }
         }
 
         // 3. Recompute forces at new positions
         self.forces = self.solver.compute_forces(&self.particles, &self.params);
 
         // 4. Second half-kick
-        for i in 0..n {
-            self.particles.vx[i] += half_dt * self.forces.ax[i];
-            self.particles.vy[i] += half_dt * self.forces.ay[i];
-            self.particles.vz[i] += half_dt * self.forces.az[i];
+        if n >= PARALLEL_STEP_THRESHOLD {
+            run_in_pool(self.params.num_threads, || {
+                let p = &mut self.particles;
+                let f = &self.forces;
+                p.vx.par_iter_mut()
+                    .zip(p.vy.par_iter_mut())
+                    .zip(p.vz.par_iter_mut())
+                    .zip(f.ax.par_iter())
+                    .zip(f.ay.par_iter())
+                    .zip(f.az.par_iter())
+                    .for_each(|(((((vx, vy), vz), &ax), &ay), &az)| {
+                        *vx += half_dt * ax;
+                        *vy += half_dt * ay;
+                        *vz += half_dt * az;
+                    });
+            });
+        } else {
+            for i in 0..n {
+                self.particles.vx[i] += half_dt * self.forces.ax[i];
+                self.particles.vy[i] += half_dt * self.forces.ay[i];
+                self.particles.vz[i] += half_dt * self.forces.az[i];
+            }
         }
 
         self.time += dt;

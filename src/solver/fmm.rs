@@ -127,7 +127,7 @@ pub fn eval_regular(r: Vec3, p: usize, out: &mut [Complex]) {
     }
 
     for m in 0..=p {
-        if m + 1 <= p {
+        if m < p {
             out[harmonic_idx(m + 1, m)] = out[harmonic_idx(m, m)].scale(r.z);
         }
         for n in (m + 2)..=p {
@@ -162,7 +162,7 @@ pub fn eval_irregular(r: Vec3, p: usize, out: &mut [Complex]) {
     }
 
     for m in 0..=p {
-        if m + 1 <= p {
+        if m < p {
             out[harmonic_idx(m + 1, m)] =
                 out[harmonic_idx(m, m)].scale((2 * m + 1) as f64 * r.z * inv_r2);
         }
@@ -176,6 +176,7 @@ pub fn eval_irregular(r: Vec3, p: usize, out: &mut [Complex]) {
 
 /// P2M: Particle-to-Multipole expansion around `center`.
 /// `M_n^m += sum_i m_i R_n^m(x_i - center)`.
+#[allow(clippy::too_many_arguments)]
 pub fn p2m_add(
     px: &[f64],
     py: &[f64],
@@ -620,9 +621,11 @@ impl GravitySolver for FmmSolver {
 /// The solid-harmonic expansion of `1 / |x_tgt - x_src|` converges with ratio `<= theta`
 /// whenever `(r_src + r_tgt) < theta * |c_tgt - c_src|`.
 ///
-/// When Plummer softening `eps > 0` is active, we additionally require `d > 4 * eps`
-/// (and `r_src + r_tgt + 4 * eps < d`) so close pairs within the softening core are
-/// always resolved via softened P2P rather than unsoftened `1/r` M2L.
+/// Because Plummer softening `1 / sqrt(r^2 + eps^2)` is non-harmonic
+/// (`nabla^2 (r^2 + eps^2)^(-1/2) != 0`), its difference from `1/r` decays as `O((eps/r)^2)`.
+/// When `eps > 0`, we therefore scale the separation guard with expansion order `order`
+/// (`(2 * order).clamp(4, 20) * eps`) so high-order far-field M2L stays accurate while close
+/// pairs remain in softened P2P.
 #[inline]
 pub(crate) fn fmm_mac(
     tree: &Octree,
@@ -630,6 +633,7 @@ pub(crate) fn fmm_mac(
     tgt: usize,
     theta: f64,
     eps: f64,
+    order: usize,
 ) -> Option<Vec3> {
     if src == tgt {
         return None;
@@ -642,7 +646,8 @@ pub(crate) fn fmm_mac(
         return None;
     }
     let r_sum = ns.max_radius + nt.max_radius;
-    if r_sum < theta * d && (eps == 0.0 || r_sum + 4.0 * eps < d) {
+    let soft_mult = (2.0 * order as f64).clamp(4.0, 20.0);
+    if r_sum < theta * d && (eps == 0.0 || r_sum + soft_mult * eps < d) {
         Some(y)
     } else {
         None
@@ -650,7 +655,12 @@ pub(crate) fn fmm_mac(
 }
 
 /// Collect a DFS pre-order antichain of disjoint task roots covering the entire tree.
-fn collect_task_roots(tree: &Octree, node_idx: usize, target_chunk: usize, out: &mut Vec<u32>) {
+pub(crate) fn collect_task_roots(
+    tree: &Octree,
+    node_idx: usize,
+    target_chunk: usize,
+    out: &mut Vec<u32>,
+) {
     let node = &tree.nodes[node_idx];
     if node.is_leaf || node.count() <= target_chunk {
         out.push(node_idx as u32);
@@ -816,7 +826,7 @@ fn dtt_upper(
         return;
     }
 
-    if let Some(y) = fmm_mac(tree, src, tgt, theta, eps) {
+    if let Some(y) = fmm_mac(tree, src, tgt, theta, eps, p) {
         m2l_add_unpacked(
             &multipoles_full[src * nf..(src + 1) * nf],
             y,
@@ -937,7 +947,7 @@ fn dtt_subtree(
     scratch_irr: &mut [Complex],
     scratch_irr_full: &mut [Complex],
 ) {
-    if let Some(y) = fmm_mac(tree, src, tgt, theta, eps) {
+    if let Some(y) = fmm_mac(tree, src, tgt, theta, eps, p) {
         let tgt_off = (tgt - base) * nc;
         m2l_add_unpacked(
             &multipoles_full[src * nf..(src + 1) * nf],

@@ -1040,17 +1040,28 @@
     proj: gl.getUniformLocation(lineProg, "u_proj"),
   };
 
-  // Particle VAO & dual VBOs
-  const particleVAO = gl.createVertexArray();
+  // Particle VAOs & dual VBOs (ping-ponged to avoid re-uploading f0 when advancing)
+  const particleVAO01 = gl.createVertexArray();
+  const particleVAO10 = gl.createVertexArray();
   const vbo0 = gl.createBuffer();
   const vbo1 = gl.createBuffer();
-  gl.bindVertexArray(particleVAO);
+
+  gl.bindVertexArray(particleVAO01);
   gl.bindBuffer(gl.ARRAY_BUFFER, vbo0);
   gl.enableVertexAttribArray(0);
   gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0);
   gl.bindBuffer(gl.ARRAY_BUFFER, vbo1);
   gl.enableVertexAttribArray(1);
   gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 0, 0);
+
+  gl.bindVertexArray(particleVAO10);
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo1);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo0);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 0, 0);
+
   gl.bindVertexArray(null);
 
   // Grid & Axes VAO
@@ -1111,8 +1122,9 @@
     pointSize: 3.2,
     exposure: 0.85,
     colorGain: 1.0,
-    uploadedF0: -1,
-    uploadedF1: -1,
+    vboFrame: [-1, -1],
+    slot0: 0,
+    lastUiPlayhead: -1,
     cam: {
       yaw: 0.65,
       pitch: 0.42,
@@ -1132,8 +1144,9 @@
   function loadTrajectory(traj) {
     state.traj = traj;
     state.playhead = 0;
-    state.uploadedF0 = -1;
-    state.uploadedF1 = -1;
+    state.vboFrame = [-1, -1];
+    state.slot0 = 0;
+    state.lastUiPlayhead = -1;
 
     // Frame camera automatically around 90th-percentile scene radius.
     state.cam.defaultDistance = Math.max(traj.sceneRadius * 3.1, 1.5);
@@ -1141,7 +1154,7 @@
     rebuildGrid(traj.sceneRadius);
 
     // Heuristic exposure tuning so 1k and 500k particle files both look crisp on load.
-    const autoExp = Math.min(1.4, Math.max(0.18, 1.35 / Math.pow(traj.nParticles / 1500, 0.28)));
+    const autoExp = Math.min(1.2, Math.max(0.14, 1.05 / Math.pow(traj.nParticles / 1500, 0.28)));
     state.exposure = Number(autoExp.toFixed(2));
     ui.rngExposure.value = String(state.exposure);
     ui.valExposure.textContent = state.exposure.toFixed(2);
@@ -1301,13 +1314,24 @@
   ui.btnOpen.addEventListener("click", () => ui.fileInput.click());
   ui.btnResetCam.addEventListener("click", resetCamera);
 
+  let activeFetchController = null;
+  let loadSeq = 0;
+
   async function handleFile(file) {
+    if (activeFetchController) {
+      activeFetchController.abort();
+      activeFetchController = null;
+    }
+    const mySeq = ++loadSeq;
     try {
       const buf = await file.arrayBuffer();
+      if (mySeq !== loadSeq) return;
       const traj = parseNbodyBuffer(buf, file.name);
       loadTrajectory(traj);
     } catch (err) {
-      alert(`Failed to load ${file.name}:\n${err.message}`);
+      if (mySeq === loadSeq) {
+        alert(`Failed to load ${file.name}:\n${err.message}`);
+      }
     }
   }
 
@@ -1516,27 +1540,36 @@
     const f1 = Math.min(maxF, f0 + 1);
     const alpha = state.gpuInterp ? (state.playhead - f0) : 0.0;
 
-    // Upload frames to GPU only when integer indices change.
-    if (f0 !== state.uploadedF0) {
-      gl.bindBuffer(gl.ARRAY_BUFFER, vbo0);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, traj.frames[f0]);
-      state.uploadedF0 = f0;
+    // Ping-pong VBOs so advancing frame-by-frame only uploads one VBO per integer step.
+    const vbos = [vbo0, vbo1];
+    if (state.vboFrame[state.slot0] !== f0) {
+      if (state.vboFrame[1 - state.slot0] === f0) {
+        state.slot0 = 1 - state.slot0;
+      } else {
+        gl.bindBuffer(gl.ARRAY_BUFFER, vbos[state.slot0]);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, traj.frames[f0]);
+        state.vboFrame[state.slot0] = f0;
+      }
     }
-    if (f1 !== state.uploadedF1) {
-      gl.bindBuffer(gl.ARRAY_BUFFER, vbo1);
+    const slot1 = 1 - state.slot0;
+    if (state.vboFrame[slot1] !== f1) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbos[slot1]);
       gl.bufferSubData(gl.ARRAY_BUFFER, 0, traj.frames[f1]);
-      state.uploadedF1 = f1;
+      state.vboFrame[slot1] = f1;
     }
 
-    // Update timeline UI & energy playhead.
-    const simTime = traj.times[f0] + (traj.times[f1] - traj.times[f0]) * alpha;
-    ui.statTime.textContent = simTime.toFixed(3);
-    ui.lblFrame.textContent = `Frame ${f0} / ${maxF}`;
-    ui.lblTime.textContent = `t = ${simTime.toFixed(4)}`;
-    if (document.activeElement !== ui.rngFrame) {
-      ui.rngFrame.value = String(state.playhead);
+    // Update timeline UI & energy playhead only when playhead changes.
+    if (state.playhead !== state.lastUiPlayhead) {
+      state.lastUiPlayhead = state.playhead;
+      const simTime = traj.times[f0] + (traj.times[f1] - traj.times[f0]) * alpha;
+      ui.statTime.textContent = simTime.toFixed(3);
+      ui.lblFrame.textContent = `Frame ${f0} / ${maxF}`;
+      ui.lblTime.textContent = `t = ${simTime.toFixed(4)}`;
+      if (document.activeElement !== ui.rngFrame) {
+        ui.rngFrame.value = String(state.playhead);
+      }
+      drawEnergyChart(state.playhead);
     }
-    drawEnergyChart(state.playhead);
 
     // Camera matrices
     const cp = Math.cos(state.cam.pitch), sp = Math.sin(state.cam.pitch);
@@ -1572,7 +1605,7 @@
 
     // Draw particles
     if (state.additive) {
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+      gl.blendFunc(gl.ONE, gl.ONE);
     } else {
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     }
@@ -1589,7 +1622,7 @@
     gl.uniform1f(pLoc.exposure, state.exposure);
     gl.uniform1i(pLoc.additive, state.additive ? 1 : 0);
 
-    gl.bindVertexArray(particleVAO);
+    gl.bindVertexArray(state.slot0 === 0 ? particleVAO01 : particleVAO10);
     gl.drawArrays(gl.POINTS, 0, traj.nParticles);
     gl.bindVertexArray(null);
   }
@@ -1602,17 +1635,23 @@
   }
 
   async function fetchBinaryWithProgress(url, label) {
+    if (activeFetchController) {
+      activeFetchController.abort();
+    }
+    const controller = new AbortController();
+    activeFetchController = controller;
+
     ui.remoteProgressWrap.classList.add("visible");
     ui.remoteProgressBar.style.width = "0%";
     ui.remoteStatus.textContent = `Downloading ${label}...`;
     ui.btnLoadRemote.disabled = true;
 
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, { signal: controller.signal });
       if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
 
       const total = Number(res.headers.get("Content-Length") || 0);
-      if (!res.body || !total) {
+      if (!res.body) {
         const buf = await res.arrayBuffer();
         ui.remoteProgressBar.style.width = "100%";
         ui.remoteStatus.textContent = `Loaded ${label} (${formatBytes(buf.byteLength)})`;
@@ -1620,33 +1659,57 @@
       }
 
       const reader = res.body.getReader();
-      const out = new Uint8Array(total);
+      const chunks = [];
       let received = 0;
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        out.set(value, received);
+        chunks.push(value);
         received += value.length;
-        const pct = Math.min(100, (received / total) * 100);
-        ui.remoteProgressBar.style.width = `${pct.toFixed(1)}%`;
-        ui.remoteStatus.textContent = `Loading ${label}: ${formatBytes(received)} / ${formatBytes(total)}`;
+        if (total > 0) {
+          const pct = Math.min(100, (received / total) * 100);
+          ui.remoteProgressBar.style.width = `${pct.toFixed(1)}%`;
+          ui.remoteStatus.textContent = `Loading ${label}: ${formatBytes(received)} / ${formatBytes(total)}`;
+        } else {
+          ui.remoteStatus.textContent = `Loading ${label}: ${formatBytes(received)}`;
+        }
       }
+      if (total > 0 && !res.headers.get("Content-Encoding") && received !== total) {
+        throw new Error(`Incomplete download: received ${received} of ${total} bytes`);
+      }
+
+      const out = new Uint8Array(received);
+      let offset = 0;
+      for (const chunk of chunks) {
+        out.set(chunk, offset);
+        offset += chunk.length;
+      }
+      ui.remoteProgressBar.style.width = "100%";
       ui.remoteStatus.textContent = `Loaded ${label} (${formatBytes(received)})`;
       return out.buffer;
     } finally {
-      ui.btnLoadRemote.disabled = false;
-      setTimeout(() => ui.remoteProgressWrap.classList.remove("visible"), 700);
+      if (activeFetchController === controller) {
+        activeFetchController = null;
+        ui.btnLoadRemote.disabled = false;
+        setTimeout(() => ui.remoteProgressWrap.classList.remove("visible"), 700);
+      }
     }
   }
 
-  async function loadRemotePath(relPath) {
+  async function loadRemotePath(relPath, { silent = false } = {}) {
     if (!relPath) return;
+    const mySeq = ++loadSeq;
     const encoded = relPath.split("/").map(encodeURIComponent).join("/");
     try {
       const buf = await fetchBinaryWithProgress(`/files/${encoded}`, relPath);
+      if (mySeq !== loadSeq) return;
       loadTrajectory(parseNbodyBuffer(buf, `remote: ${relPath}`));
     } catch (err) {
-      ui.remoteStatus.textContent = `Error: ${err.message}`;
+      if (err && err.name === "AbortError") return;
+      if (mySeq === loadSeq) {
+        ui.remoteStatus.textContent = `Error: ${err.message}`;
+      }
+      if (silent) throw err;
       alert(`Failed to load remote file ${relPath}:\n${err.message}`);
     }
   }
@@ -1699,9 +1762,12 @@
     const remoteFiles = await refreshRemoteFiles();
 
     if (fileUrl) {
+      const mySeq = ++loadSeq;
       try {
         const buf = await fetchBinaryWithProgress(fileUrl, fileUrl);
-        loadTrajectory(parseNbodyBuffer(buf, fileUrl));
+        if (mySeq === loadSeq) {
+          loadTrajectory(parseNbodyBuffer(buf, fileUrl));
+        }
         requestAnimationFrame(render);
         return;
       } catch (err) {
@@ -1712,7 +1778,7 @@
     // If served by `nbody-gravity-sim serve` and a modest-sized .nbody exists, load newest automatically.
     if (remoteFiles.length > 0 && remoteFiles[0].size <= 80 * 1024 * 1024) {
       try {
-        await loadRemotePath(remoteFiles[0].path);
+        await loadRemotePath(remoteFiles[0].path, { silent: true });
         requestAnimationFrame(render);
         return;
       } catch (err) {

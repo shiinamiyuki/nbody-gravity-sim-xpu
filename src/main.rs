@@ -1,5 +1,6 @@
 use std::env;
-use std::time::Instant;
+use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 use nbody_gravity_sim::export::BinaryTrajectoryWriter;
 use nbody_gravity_sim::ic;
@@ -28,7 +29,7 @@ fn print_usage() {
                         gpu-direct-fp64, gpu-direct-df32, gpu-direct-fp32\n\
                         gpu-bh-fp64, gpu-bh-df32, gpu-bh-fp32\n\
                         gpu-fmm-fp64, gpu-fmm-df32, gpu-fmm-fp32\n\
-               Scenes:  plummer (default), collide, kepler, figure8\n\
+               Scenes:  plummer (default), collide, plummer_collide, kepler, figure8\n\
                Stride:  save every K steps (default: 1)\n\
            nbody-gravity-sim serve [port_or_addr] [root_dir]\n\
                Start HTTP server for web/index.html + remote .nbody file browser (SSH-friendly).\n\
@@ -125,17 +126,18 @@ fn build_scene(scene: &str, n: usize) -> (Particles, f64) {
     }
 }
 
-fn run_sim<S: GravitySolver>(
-    solver: S,
-    scene: &str,
+struct RunOpts<'a> {
+    scene: &'a str,
     n: usize,
     steps: usize,
     dt: f64,
-    output: Option<&str>,
+    output: Option<&'a str>,
     stride: usize,
-) {
-    let stride = stride.max(1);
-    let (particles, softening) = build_scene(scene, n);
+}
+
+fn run_sim<S: GravitySolver>(solver: S, opts: &RunOpts) {
+    let stride = opts.stride.max(1);
+    let (particles, softening) = build_scene(opts.scene, opts.n);
     let actual_n = particles.len();
     let params = SimParams {
         g: 1.0,
@@ -146,8 +148,8 @@ fn run_sim<S: GravitySolver>(
     let mut sim = Simulation::new(particles, params, solver);
     let d0 = sim.diagnostics();
 
-    let expected_frames = (steps / stride + 1) as u64;
-    let mut writer = output.map(|path| {
+    let expected_frames = (opts.steps / stride + 1) as u64;
+    let mut writer = opts.output.map(|path| {
         BinaryTrajectoryWriter::create(path, actual_n, expected_frames)
             .expect("failed to create output file")
     });
@@ -156,35 +158,70 @@ fn run_sim<S: GravitySolver>(
             .expect("failed to write initial frame");
     }
 
-    let t0 = Instant::now();
-    for step in 1..=steps {
-        sim.step(dt);
-        if step % stride == 0 {
-            if let Some(w) = writer.as_mut() {
-                let diag = sim.diagnostics();
-                w.write_frame(&diag, &sim.particles)
-                    .expect("failed to write frame");
-            }
+    let t_total = Instant::now();
+    let mut solver_elapsed = Duration::ZERO;
+    for step in 1..=opts.steps {
+        let t_step = Instant::now();
+        sim.step(opts.dt);
+        solver_elapsed += t_step.elapsed();
+        if step % stride == 0
+            && let Some(w) = writer.as_mut()
+        {
+            let diag = sim.diagnostics();
+            w.write_frame(&diag, &sim.particles)
+                .expect("failed to write frame");
         }
     }
     let frames_saved = writer.map(|w| w.finish().expect("failed to finalize trajectory"));
-    let elapsed = t0.elapsed().as_secs_f64();
+    let total_elapsed = t_total.elapsed().as_secs_f64();
+    let solver_secs = solver_elapsed.as_secs_f64();
     let d1 = sim.diagnostics();
     let rel_de = (d1.total_energy - d0.total_energy).abs() / d0.total_energy.abs().max(1e-30);
 
     println!(
-        "Solver: {} | scene = {scene} | N = {actual_n} | steps = {steps} | dt = {dt} | elapsed = {:.3}s ({:.2} ms/step)",
+        "Solver: {} | scene = {} | N = {actual_n} | steps = {} | dt = {} | solver = {:.3}s ({:.2} ms/step) | wall = {:.3}s",
         sim.solver.name(),
-        elapsed,
-        elapsed * 1e3 / steps.max(1) as f64
+        opts.scene,
+        opts.steps,
+        opts.dt,
+        solver_secs,
+        solver_secs * 1e3 / opts.steps.max(1) as f64,
+        total_elapsed
     );
     println!(
         "E0 = {:.6e}, E1 = {:.6e}, |dE/E0| = {:.2e}",
         d0.total_energy, d1.total_energy, rel_de
     );
-    if let (Some(path), Some(f)) = (output, frames_saved) {
+    if let (Some(path), Some(f)) = (opts.output, frames_saved) {
         println!("Exported {f} frames ({actual_n} particles) to {path}");
     }
+}
+
+#[cfg(feature = "cuda")]
+fn run_gpu_method(method: &str, opts: &RunOpts) -> bool {
+    let Some(rest) = method.strip_prefix("gpu-") else {
+        return false;
+    };
+    let (algo, prec_str) = rest.split_once('-').unwrap_or((rest, "auto"));
+    let precision = match prec_str {
+        "auto" => GpuPrecision::Auto,
+        "fp64" => GpuPrecision::Fp64,
+        "df32" => GpuPrecision::DoubleFp32,
+        "fp32" => GpuPrecision::Fp32,
+        _ => return false,
+    };
+    if !matches!(algo, "direct" | "bh" | "fmm") {
+        return false;
+    }
+
+    let rt = CudaRuntime::new(0).expect("CUDA init failed");
+    match algo {
+        "direct" => run_sim(GpuDirectSolver::new(rt, precision), opts),
+        "bh" => run_sim(GpuBarnesHutSolver::new(rt, 0.5, precision), opts),
+        "fmm" => run_sim(GpuFmmSolver::new(rt, 6, 0.5, precision), opts),
+        _ => unreachable!(),
+    }
+    true
 }
 
 #[cfg(feature = "cuda")]
@@ -255,6 +292,20 @@ fn cmd_compare_gpu(n: usize, softening: f64) {
     bench("CUDA FMM (p=6,th=0.5) [fp32]", &GpuFmmSolver::new(rt.clone(), 6, 0.5, GpuPrecision::Fp32));
 }
 
+fn parse_arg<T: FromStr>(args: &[String], idx: usize, name: &str, default: T) -> T {
+    match args.get(idx) {
+        None => default,
+        Some(s) => match s.parse::<T>() {
+            Ok(v) => v,
+            Err(_) => {
+                eprintln!("Invalid {name} '{s}'");
+                print_usage();
+                std::process::exit(1);
+            }
+        },
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -264,15 +315,15 @@ fn main() {
 
     match args[1].as_str() {
         "compare" => {
-            let n = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2000);
-            let softening = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+            let n = parse_arg(&args, 2, "N", 2000usize);
+            let softening = parse_arg(&args, 3, "softening", 0.0f64);
             cmd_compare(n, softening);
         }
         "compare-gpu" => {
             #[cfg(feature = "cuda")]
             {
-                let n = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(20000);
-                let softening = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                let n = parse_arg(&args, 2, "N", 20000usize);
+                let softening = parse_arg(&args, 3, "softening", 0.0f64);
                 cmd_compare_gpu(n, softening);
             }
             #[cfg(not(feature = "cuda"))]
@@ -282,82 +333,24 @@ fn main() {
         }
         "run" => {
             let method = args.get(2).map(|s| s.as_str()).unwrap_or("fmm");
-            let n = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(2000);
-            let steps = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(100);
-            let dt = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(0.01);
-            let output = args
-                .get(6)
-                .map(|s| s.as_str())
-                .filter(|s| *s != "-" && !s.is_empty());
-            let scene = args.get(7).map(|s| s.as_str()).unwrap_or("plummer");
-            let stride = args.get(8).and_then(|s| s.parse().ok()).unwrap_or(1);
+            let opts = RunOpts {
+                n: parse_arg(&args, 3, "N", 2000usize),
+                steps: parse_arg(&args, 4, "steps", 100usize),
+                dt: parse_arg(&args, 5, "dt", 0.01f64),
+                output: args
+                    .get(6)
+                    .map(|s| s.as_str())
+                    .filter(|s| *s != "-" && !s.is_empty()),
+                scene: args.get(7).map(|s| s.as_str()).unwrap_or("plummer"),
+                stride: parse_arg(&args, 8, "stride", 1usize),
+            };
 
             match method {
-                "direct" => run_sim(DirectSolver::new(), scene, n, steps, dt, output, stride),
-                "bh" | "barnes-hut" => {
-                    run_sim(BarnesHutSolver::new(0.5), scene, n, steps, dt, output, stride)
-                }
-                "fmm" => run_sim(FmmSolver::new(6, 0.5), scene, n, steps, dt, output, stride),
+                "direct" => run_sim(DirectSolver::new(), &opts),
+                "bh" | "barnes-hut" => run_sim(BarnesHutSolver::new(0.5), &opts),
+                "fmm" => run_sim(FmmSolver::new(6, 0.5), &opts),
                 #[cfg(feature = "cuda")]
-                "gpu-direct" | "gpu-direct-auto" => {
-                    let rt = CudaRuntime::new(0).expect("CUDA init failed");
-                    run_sim(GpuDirectSolver::new(rt, GpuPrecision::Auto), scene, n, steps, dt, output, stride);
-                }
-                #[cfg(feature = "cuda")]
-                "gpu-direct-fp64" => {
-                    let rt = CudaRuntime::new(0).expect("CUDA init failed");
-                    run_sim(GpuDirectSolver::new(rt, GpuPrecision::Fp64), scene, n, steps, dt, output, stride);
-                }
-                #[cfg(feature = "cuda")]
-                "gpu-direct-df32" => {
-                    let rt = CudaRuntime::new(0).expect("CUDA init failed");
-                    run_sim(GpuDirectSolver::new(rt, GpuPrecision::DoubleFp32), scene, n, steps, dt, output, stride);
-                }
-                #[cfg(feature = "cuda")]
-                "gpu-direct-fp32" => {
-                    let rt = CudaRuntime::new(0).expect("CUDA init failed");
-                    run_sim(GpuDirectSolver::new(rt, GpuPrecision::Fp32), scene, n, steps, dt, output, stride);
-                }
-                #[cfg(feature = "cuda")]
-                "gpu-bh" | "gpu-bh-auto" => {
-                    let rt = CudaRuntime::new(0).expect("CUDA init failed");
-                    run_sim(GpuBarnesHutSolver::new(rt, 0.5, GpuPrecision::Auto), scene, n, steps, dt, output, stride);
-                }
-                #[cfg(feature = "cuda")]
-                "gpu-bh-fp64" => {
-                    let rt = CudaRuntime::new(0).expect("CUDA init failed");
-                    run_sim(GpuBarnesHutSolver::new(rt, 0.5, GpuPrecision::Fp64), scene, n, steps, dt, output, stride);
-                }
-                #[cfg(feature = "cuda")]
-                "gpu-bh-df32" => {
-                    let rt = CudaRuntime::new(0).expect("CUDA init failed");
-                    run_sim(GpuBarnesHutSolver::new(rt, 0.5, GpuPrecision::DoubleFp32), scene, n, steps, dt, output, stride);
-                }
-                #[cfg(feature = "cuda")]
-                "gpu-bh-fp32" => {
-                    let rt = CudaRuntime::new(0).expect("CUDA init failed");
-                    run_sim(GpuBarnesHutSolver::new(rt, 0.5, GpuPrecision::Fp32), scene, n, steps, dt, output, stride);
-                }
-                #[cfg(feature = "cuda")]
-                "gpu-fmm" | "gpu-fmm-auto" => {
-                    let rt = CudaRuntime::new(0).expect("CUDA init failed");
-                    run_sim(GpuFmmSolver::new(rt, 6, 0.5, GpuPrecision::Auto), scene, n, steps, dt, output, stride);
-                }
-                #[cfg(feature = "cuda")]
-                "gpu-fmm-fp64" => {
-                    let rt = CudaRuntime::new(0).expect("CUDA init failed");
-                    run_sim(GpuFmmSolver::new(rt, 6, 0.5, GpuPrecision::Fp64), scene, n, steps, dt, output, stride);
-                }
-                #[cfg(feature = "cuda")]
-                "gpu-fmm-df32" => {
-                    let rt = CudaRuntime::new(0).expect("CUDA init failed");
-                    run_sim(GpuFmmSolver::new(rt, 6, 0.5, GpuPrecision::DoubleFp32), scene, n, steps, dt, output, stride);
-                }
-                #[cfg(feature = "cuda")]
-                "gpu-fmm-fp32" => {
-                    let rt = CudaRuntime::new(0).expect("CUDA init failed");
-                    run_sim(GpuFmmSolver::new(rt, 6, 0.5, GpuPrecision::Fp32), scene, n, steps, dt, output, stride);
-                }
+                m if run_gpu_method(m, &opts) => {}
                 _ => {
                     eprintln!("Unknown solver '{method}'. (For GPU solvers, build with `--features cuda`)");
                     print_usage();
