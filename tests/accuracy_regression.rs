@@ -1,0 +1,723 @@
+use std::f64::consts::PI;
+
+use nbody_gravity_sim::ic::{self, Rng};
+use nbody_gravity_sim::solver::fmm::{
+    Complex, l2l_add, l2p_eval, m2l_add, m2m_add, num_coeffs, p2m_add,
+};
+use nbody_gravity_sim::{
+    AccuracyMetrics, BarnesHutSolver, Body, DirectSolver, FmmSolver, GravitySolver, Particles,
+    SimParams, Simulation, Vec3,
+};
+
+// ============================================================================
+// 1. FMM Mathematical Kernel Unit / Identity Regression Tests
+// ============================================================================
+
+#[test]
+fn fmm_kernels_p2m_m2l_l2p_exponential_convergence() {
+    let mut rng = Rng::new(101);
+    let src_center = Vec3::new(-2.0, -1.0, 0.5);
+    let tgt_center = Vec3::new(2.5, 1.8, -1.2);
+    let cell_radius = 0.6;
+
+    let n_src = 25;
+    let n_tgt = 15;
+
+    let mut sx = Vec::with_capacity(n_src);
+    let mut sy = Vec::with_capacity(n_src);
+    let mut sz = Vec::with_capacity(n_src);
+    let mut sm = Vec::with_capacity(n_src);
+    for _ in 0..n_src {
+        let p = src_center + rng.unit_sphere() * (cell_radius * rng.next_f64());
+        sx.push(p.x);
+        sy.push(p.y);
+        sz.push(p.z);
+        sm.push(rng.range(0.5, 2.0));
+    }
+
+    let mut targets = Vec::with_capacity(n_tgt);
+    for _ in 0..n_tgt {
+        targets.push(tgt_center + rng.unit_sphere() * (cell_radius * rng.next_f64()));
+    }
+
+    // Exact direct potential phi = sum m_j / r and gradient grad_phi = sum m_j (x_j - x_t) / r^3.
+    let mut exact_phi = vec![0.0; n_tgt];
+    let mut exact_grad = vec![Vec3::ZERO; n_tgt];
+    for (ti, &t) in targets.iter().enumerate() {
+        for si in 0..n_src {
+            let d = Vec3::new(sx[si] - t.x, sy[si] - t.y, sz[si] - t.z);
+            let r = d.norm();
+            exact_phi[ti] += sm[si] / r;
+            exact_grad[ti] += d * (sm[si] / (r * r * r));
+        }
+    }
+
+    let mut prev_pot_err = f64::INFINITY;
+    let mut prev_grad_err = f64::INFINITY;
+
+    for &p in &[2usize, 4, 6, 8, 10, 12] {
+        let nc = num_coeffs(p);
+        let mut mult = vec![Complex::ZERO; nc];
+        let mut local = vec![Complex::ZERO; nc];
+        let mut reg = vec![Complex::ZERO; nc];
+        let mut irr = vec![Complex::ZERO; num_coeffs(2 * p)];
+
+        p2m_add(&sx, &sy, &sz, &sm, src_center, p, &mut mult, &mut reg);
+        m2l_add(&mult, tgt_center - src_center, p, &mut local, &mut irr);
+
+        let mut max_pot_err = 0.0_f64;
+        let mut max_grad_err = 0.0_f64;
+        for (ti, &t) in targets.iter().enumerate() {
+            let (phi, grad) = l2p_eval(&local, t - tgt_center, p, &mut reg);
+            let pot_rel = (phi - exact_phi[ti]).abs() / exact_phi[ti].abs();
+            let grad_rel = (grad - exact_grad[ti]).norm() / exact_grad[ti].norm();
+            max_pot_err = max_pot_err.max(pot_rel);
+            max_grad_err = max_grad_err.max(grad_rel);
+        }
+
+        assert!(
+            max_pot_err < prev_pot_err,
+            "P2M-M2L-L2P potential error did not decrease at p={p}: {max_pot_err:e} >= {prev_pot_err:e}"
+        );
+        assert!(
+            max_grad_err < prev_grad_err,
+            "P2M-M2L-L2P gradient error did not decrease at p={p}: {max_grad_err:e} >= {prev_grad_err:e}"
+        );
+        prev_pot_err = max_pot_err;
+        prev_grad_err = max_grad_err;
+    }
+
+    assert!(
+        prev_pot_err < 1e-12,
+        "Expected p=12 potential relative error < 1e-12, got {prev_pot_err:e}"
+    );
+    assert!(
+        prev_grad_err < 5e-11,
+        "Expected p=12 gradient relative error < 5e-11, got {prev_grad_err:e}"
+    );
+}
+
+#[test]
+fn fmm_kernel_m2m_exact_addition_theorem() {
+    let mut rng = Rng::new(202);
+    let child_center = Vec3::new(0.4, -0.3, 0.25);
+    let parent_center = Vec3::new(-0.1, 0.2, -0.15);
+    let p = 8;
+    let nc = num_coeffs(p);
+
+    let n = 20;
+    let mut x = Vec::with_capacity(n);
+    let mut y = Vec::with_capacity(n);
+    let mut z = Vec::with_capacity(n);
+    let mut m = Vec::with_capacity(n);
+    for _ in 0..n {
+        let pos = child_center + rng.unit_sphere() * 0.5;
+        x.push(pos.x);
+        y.push(pos.y);
+        z.push(pos.z);
+        m.push(rng.range(0.1, 3.0));
+    }
+
+    let mut reg = vec![Complex::ZERO; nc];
+    let mut direct_parent = vec![Complex::ZERO; nc];
+    p2m_add(&x, &y, &z, &m, parent_center, p, &mut direct_parent, &mut reg);
+
+    let mut child_m = vec![Complex::ZERO; nc];
+    p2m_add(&x, &y, &z, &m, child_center, p, &mut child_m, &mut reg);
+    let mut translated_parent = vec![Complex::ZERO; nc];
+    m2m_add(
+        &child_m,
+        child_center - parent_center,
+        p,
+        &mut translated_parent,
+        &mut reg,
+    );
+
+    for k in 0..nc {
+        let diff = (direct_parent[k].re - translated_parent[k].re)
+            .hypot(direct_parent[k].im - translated_parent[k].im);
+        let scale = direct_parent[k].re.hypot(direct_parent[k].im).max(1.0);
+        assert!(
+            diff / scale < 1e-13,
+            "M2M mismatch at coeff {k}: diff={diff:e}, scale={scale:e}"
+        );
+    }
+}
+
+#[test]
+fn fmm_kernel_l2l_exact_translation() {
+    let mut rng = Rng::new(303);
+    let src_center = Vec3::new(-4.0, 2.0, -1.5);
+    let parent_center = Vec3::new(2.0, -1.5, 1.0);
+    let child_center = parent_center + Vec3::new(0.25, -0.2, 0.15);
+    let p = 12;
+    let nc = num_coeffs(p);
+
+    let mut mult = vec![Complex::ZERO; nc];
+    let mut reg = vec![Complex::ZERO; nc];
+    let mut irr = vec![Complex::ZERO; num_coeffs(2 * p)];
+
+    let mut sx = Vec::new();
+    let mut sy = Vec::new();
+    let mut sz = Vec::new();
+    let mut sm = Vec::new();
+    for _ in 0..10 {
+        let pos = src_center + rng.unit_sphere() * 0.4;
+        sx.push(pos.x);
+        sy.push(pos.y);
+        sz.push(pos.z);
+        sm.push(rng.range(0.5, 1.5));
+    }
+    p2m_add(&sx, &sy, &sz, &sm, src_center, p, &mut mult, &mut reg);
+
+    // Path A: M2L directly to child_center.
+    let mut l_direct_child = vec![Complex::ZERO; nc];
+    m2l_add(&mult, child_center - src_center, p, &mut l_direct_child, &mut irr);
+
+    // Path B: M2L to parent_center, then L2L to child_center.
+    let mut l_parent = vec![Complex::ZERO; nc];
+    m2l_add(&mult, parent_center - src_center, p, &mut l_parent, &mut irr);
+    let mut l_via_l2l = vec![Complex::ZERO; nc];
+    l2l_add(
+        &l_parent,
+        child_center - parent_center,
+        p,
+        &mut l_via_l2l,
+        &mut reg,
+    );
+
+    let eval_pt = child_center + Vec3::new(-0.1, 0.12, 0.08);
+    let (phi_a, grad_a) = l2p_eval(&l_direct_child, eval_pt - child_center, p, &mut reg);
+    let (phi_b, grad_b) = l2p_eval(&l_via_l2l, eval_pt - child_center, p, &mut reg);
+
+    assert!(
+        (phi_a - phi_b).abs() / phi_a.abs() < 1e-11,
+        "L2L potential mismatch: {phi_a:e} vs {phi_b:e}"
+    );
+    assert!(
+        (grad_a - grad_b).norm() / grad_a.norm() < 1e-10,
+        "L2L gradient mismatch: {grad_a:?} vs {grad_b:?}"
+    );
+}
+
+// ============================================================================
+// 2. Direct Solver Exactness, Symmetry & Determinism Tests
+// ============================================================================
+
+#[test]
+fn direct_two_body_analytical_exact() {
+    let m1 = 2.5;
+    let m2 = 4.0;
+    let r = 3.0;
+    let g = 1.7;
+    let particles = Particles::from_bodies(&[
+        Body::new(Vec3::new(0.0, 0.0, 0.0), Vec3::ZERO, m1),
+        Body::new(Vec3::new(r, 0.0, 0.0), Vec3::ZERO, m2),
+    ]);
+
+    for &eps in &[0.0, 0.25] {
+        let params = SimParams {
+            g,
+            softening: eps,
+            num_threads: Some(2),
+        };
+        let res = DirectSolver::new().compute_forces(&particles, &params);
+        let denom = (r * r + eps * eps).sqrt();
+        let expected_a1x = g * m2 * r / (denom * denom * denom);
+        let expected_a2x = -g * m1 * r / (denom * denom * denom);
+        let expected_phi1 = -g * m2 / denom;
+        let expected_phi2 = -g * m1 / denom;
+
+        assert!((res.ax[0] - expected_a1x).abs() < 1e-14);
+        assert!((res.ax[1] - expected_a2x).abs() < 1e-14);
+        assert!(res.ay[0].abs() < 1e-15 && res.az[0].abs() < 1e-15);
+        assert!((res.potential[0] - expected_phi1).abs() < 1e-14);
+        assert!((res.potential[1] - expected_phi2).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn direct_newton_third_law_and_thread_determinism() {
+    let particles = ic::plummer_sphere(512, 1.0, 1.0, 1.0, 7);
+    let single = DirectSolver::new().compute_forces(
+        &particles,
+        &SimParams {
+            g: 1.0,
+            softening: 0.02,
+            num_threads: Some(1),
+        },
+    );
+    let multi = DirectSolver::new().compute_forces(
+        &particles,
+        &SimParams {
+            g: 1.0,
+            softening: 0.02,
+            num_threads: None,
+        },
+    );
+
+    let net_f = multi.net_force(&particles).norm();
+    assert!(net_f < 1e-13, "Newton's 3rd law violated: |F_net| = {net_f:e}");
+
+    let metrics = AccuracyMetrics::compute(&multi, &single);
+    assert!(
+        metrics.max_force_rel < 1e-14 && metrics.max_pot_rel < 1e-14,
+        "Direct 1-thread vs multi-thread mismatch: {metrics:?}"
+    );
+}
+
+// ============================================================================
+// 3. Barnes-Hut Accuracy Regression Tests
+// ============================================================================
+
+#[test]
+fn barnes_hut_theta_zero_matches_direct_exact() {
+    let particles = ic::plummer_sphere(400, 1.0, 1.0, 1.0, 11);
+    let params = SimParams {
+        g: 1.0,
+        softening: 0.05,
+        num_threads: None,
+    };
+
+    let direct = DirectSolver::new().compute_forces(&particles, &params);
+    let bh0 = BarnesHutSolver::new(0.0).compute_forces(&particles, &params);
+    let m = AccuracyMetrics::compute(&bh0, &direct);
+
+    assert!(
+        m.max_force_rel < 1e-12 && m.max_pot_rel < 1e-12,
+        "Barnes-Hut theta=0 must match Direct exactly, got {m:?}"
+    );
+}
+
+#[test]
+fn barnes_hut_theta_monotonic_convergence_plummer() {
+    let particles = ic::plummer_sphere(1000, 1.0, 1.0, 1.0, 42);
+    let params = SimParams {
+        g: 1.0,
+        softening: 0.05,
+        num_threads: None,
+    };
+    let direct = DirectSolver::new().compute_forces(&particles, &params);
+
+    let thetas = [0.9, 0.7, 0.5, 0.3, 0.1];
+    let mut prev_l2_f = f64::INFINITY;
+    let mut prev_l2_p = f64::INFINITY;
+
+    for &theta in &thetas {
+        let bh = BarnesHutSolver::new(theta).compute_forces(&particles, &params);
+        let m = AccuracyMetrics::compute(&bh, &direct);
+        assert!(
+            m.l2_force_rel < prev_l2_f,
+            "BH L2 force error did not decrease at theta={theta}: {:e} >= {:e}",
+            m.l2_force_rel,
+            prev_l2_f
+        );
+        assert!(
+            m.l2_pot_rel < prev_l2_p,
+            "BH L2 potential error did not decrease at theta={theta}: {:e} >= {:e}",
+            m.l2_pot_rel,
+            prev_l2_p
+        );
+        prev_l2_f = m.l2_force_rel;
+        prev_l2_p = m.l2_pot_rel;
+
+        if (theta - 0.5).abs() < 1e-9 {
+            assert!(
+                m.l2_force_rel < 1.5e-2 && m.l2_pot_rel < 3e-3,
+                "BH theta=0.5 regression threshold exceeded: {m:?}"
+            );
+        }
+        if (theta - 0.1).abs() < 1e-9 {
+            assert!(
+                m.l2_force_rel < 5e-4 && m.l2_pot_rel < 1e-4,
+                "BH theta=0.1 regression threshold exceeded: {m:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn barnes_hut_colliding_clusters_and_determinism() {
+    let particles = ic::colliding_plummer_clusters(500, 1.0, 0.5, 10.0, 1.0, 0.5, 1.0, 99);
+    let params_1 = SimParams {
+        g: 1.0,
+        softening: 0.03,
+        num_threads: Some(1),
+    };
+    let params_n = SimParams {
+        g: 1.0,
+        softening: 0.03,
+        num_threads: None,
+    };
+
+    let direct = DirectSolver::new().compute_forces(&particles, &params_n);
+    let bh_1 = BarnesHutSolver::new(0.4).compute_forces(&particles, &params_1);
+    let bh_n = BarnesHutSolver::new(0.4).compute_forces(&particles, &params_n);
+
+    let det = AccuracyMetrics::compute(&bh_n, &bh_1);
+    assert!(
+        det.max_force_rel < 1e-14 && det.max_pot_rel < 1e-14,
+        "BH single vs multi-thread mismatch: {det:?}"
+    );
+
+    let acc = AccuracyMetrics::compute(&bh_n, &direct);
+    assert!(
+        acc.l2_force_rel < 1e-2 && acc.l2_pot_rel < 2e-3,
+        "BH colliding clusters accuracy regression: {acc:?}"
+    );
+}
+
+// ============================================================================
+// 4. FMM Accuracy Regression Tests
+// ============================================================================
+
+#[test]
+fn fmm_exponential_order_convergence_plummer() {
+    let particles = ic::plummer_sphere(1000, 1.0, 1.0, 1.0, 42);
+    let params = SimParams {
+        g: 1.0,
+        softening: 0.0,
+        num_threads: None,
+    };
+    let direct = DirectSolver::new().compute_forces(&particles, &params);
+
+    let orders_and_bounds = [
+        (2usize, 5e-2, 2e-2),
+        (4, 5e-3, 1e-3),
+        (6, 5e-4, 1e-4),
+        (8, 5e-5, 1e-5),
+        (10, 5e-6, 1e-6),
+    ];
+
+    let mut prev_f = f64::INFINITY;
+    let mut prev_p = f64::INFINITY;
+
+    for &(order, max_l2_f, max_l2_p) in &orders_and_bounds {
+        let fmm = FmmSolver::new(order, 0.5).compute_forces(&particles, &params);
+        let m = AccuracyMetrics::compute(&fmm, &direct);
+
+        assert!(
+            m.l2_force_rel < prev_f && m.l2_pot_rel < prev_p,
+            "FMM error failed to decrease monotonically at order={order}: {m:?}"
+        );
+        assert!(
+            m.l2_force_rel < max_l2_f && m.l2_pot_rel < max_l2_p,
+            "FMM order={order} regression bound exceeded: {m:?} (bounds: f<{max_l2_f:e}, p<{max_l2_p:e})"
+        );
+        prev_f = m.l2_force_rel;
+        prev_p = m.l2_pot_rel;
+    }
+}
+
+#[test]
+fn fmm_theta_monotonic_convergence_uniform_cube() {
+    let particles = ic::uniform_cube(1000, 1.0, 1.0, 123);
+    let params = SimParams {
+        g: 1.0,
+        softening: 0.0,
+        num_threads: None,
+    };
+    let direct = DirectSolver::new().compute_forces(&particles, &params);
+
+    let mut prev_f = f64::INFINITY;
+    let mut prev_p = f64::INFINITY;
+
+    for &theta in &[0.75, 0.55, 0.35] {
+        let fmm = FmmSolver::new(6, theta).compute_forces(&particles, &params);
+        let m = AccuracyMetrics::compute(&fmm, &direct);
+        assert!(
+            m.l2_force_rel < prev_f && m.l2_pot_rel < prev_p,
+            "FMM theta={theta} error failed to decrease monotonically: {m:?}"
+        );
+        prev_f = m.l2_force_rel;
+        prev_p = m.l2_pot_rel;
+    }
+
+    assert!(
+        prev_f < 1e-6 && prev_p < 1e-7,
+        "FMM p=6, theta=0.35 uniform cube accuracy regression: f={prev_f:e}, p={prev_p:e}"
+    );
+}
+
+#[test]
+fn fmm_colliding_clusters_adaptive_multiscale() {
+    let particles = ic::colliding_plummer_clusters(500, 1.0, 0.4, 12.0, 1.5, 0.4, 1.0, 77);
+    let params = SimParams {
+        g: 1.0,
+        softening: 0.0,
+        num_threads: None,
+    };
+
+    let direct = DirectSolver::new().compute_forces(&particles, &params);
+    let fmm = FmmSolver::new(8, 0.5).compute_forces(&particles, &params);
+    let m = AccuracyMetrics::compute(&fmm, &direct);
+
+    assert!(
+        m.l2_force_rel < 2e-5 && m.l2_pot_rel < 2e-6,
+        "FMM adaptive multi-scale accuracy regression: {m:?}"
+    );
+}
+
+#[test]
+fn fmm_softened_plummer_beats_barnes_hut() {
+    let particles = ic::plummer_sphere(1000, 1.0, 1.0, 1.0, 55);
+    let params = SimParams {
+        g: 1.0,
+        softening: 0.05,
+        num_threads: None,
+    };
+
+    let direct = DirectSolver::new().compute_forces(&particles, &params);
+    let bh = BarnesHutSolver::new(0.5).compute_forces(&particles, &params);
+    let fmm = FmmSolver::new(6, 0.5).compute_forces(&particles, &params);
+
+    let m_bh = AccuracyMetrics::compute(&bh, &direct);
+    let m_fmm = AccuracyMetrics::compute(&fmm, &direct);
+
+    assert!(
+        m_fmm.l2_force_rel < 2e-3 && m_fmm.l2_pot_rel < 1e-3,
+        "Softened FMM accuracy regression: {m_fmm:?}"
+    );
+    assert!(
+        m_fmm.l2_force_rel < m_bh.l2_force_rel * 0.5,
+        "Expected FMM ({:e}) to be substantially more accurate than BH ({:e})",
+        m_fmm.l2_force_rel,
+        m_bh.l2_force_rel
+    );
+}
+
+#[test]
+fn fmm_leaf_size_invariance_and_thread_determinism() {
+    let particles = ic::plummer_sphere(800, 1.0, 1.0, 1.0, 314);
+    let params_1 = SimParams {
+        g: 1.0,
+        softening: 0.0,
+        num_threads: Some(1),
+    };
+    let params_n = SimParams {
+        g: 1.0,
+        softening: 0.0,
+        num_threads: None,
+    };
+
+    let direct = DirectSolver::new().compute_forces(&particles, &params_n);
+
+    for &leaf in &[8usize, 32, 96] {
+        let solver = FmmSolver::new(6, 0.5).with_max_leaf_size(leaf);
+        let r1 = solver.compute_forces(&particles, &params_1);
+        let rn = solver.compute_forces(&particles, &params_n);
+
+        let det = AccuracyMetrics::compute(&rn, &r1);
+        assert!(
+            det.max_force_rel < 1e-13 && det.max_pot_rel < 1e-13,
+            "FMM leaf={leaf} 1-thread vs multi-thread mismatch: {det:?}"
+        );
+
+        let acc = AccuracyMetrics::compute(&rn, &direct);
+        assert!(
+            acc.l2_force_rel < 5e-4 && acc.l2_pot_rel < 1e-4,
+            "FMM leaf={leaf} accuracy regression: {acc:?}"
+        );
+    }
+}
+
+// ============================================================================
+// 5. Edge Case Regression Tests
+// ============================================================================
+
+#[test]
+fn all_solvers_handle_small_and_coincident_particles() {
+    let params_soft = SimParams {
+        g: 1.0,
+        softening: 0.1,
+        num_threads: None,
+    };
+
+    let direct = DirectSolver::new();
+    let bh = BarnesHutSolver::new(0.5);
+    let fmm = FmmSolver::new(6, 0.5);
+
+    // N = 0, 1, 2
+    for n in [0usize, 1, 2] {
+        let p = ic::uniform_cube(n, 1.0, 1.0, 5);
+        let r_d = direct.compute_forces(&p, &params_soft);
+        let r_b = bh.compute_forces(&p, &params_soft);
+        let r_f = fmm.compute_forces(&p, &params_soft);
+        let m_b = AccuracyMetrics::compute(&r_b, &r_d);
+        let m_f = AccuracyMetrics::compute(&r_f, &r_d);
+        assert!(m_b.max_force_rel < 1e-13 && m_f.max_force_rel < 1e-13);
+    }
+
+    // Coincident particles (tests max_depth guard in octree & softened P2P)
+    let mut coincident = Particles::new();
+    for _ in 0..40 {
+        coincident.push(Body::new(Vec3::new(1.0, -2.0, 3.0), Vec3::ZERO, 1.0));
+    }
+    coincident.push(Body::new(Vec3::new(-4.0, 5.0, -6.0), Vec3::ZERO, 2.0));
+
+    let r_d = direct.compute_forces(&coincident, &params_soft);
+    let r_b = bh.compute_forces(&coincident, &params_soft);
+    let r_f = fmm.compute_forces(&coincident, &params_soft);
+
+    for i in 0..coincident.len() {
+        assert!(r_d.ax[i].is_finite() && r_b.ax[i].is_finite() && r_f.ax[i].is_finite());
+        assert!(r_d.potential[i].is_finite() && r_b.potential[i].is_finite() && r_f.potential[i].is_finite());
+    }
+    let m_b = AccuracyMetrics::compute(&r_b, &r_d);
+    let m_f = AccuracyMetrics::compute(&r_f, &r_d);
+    let r_f8 = FmmSolver::new(8, 0.5).compute_forces(&coincident, &params_soft);
+    let m_f8 = AccuracyMetrics::compute(&r_f8, &r_d);
+    assert!(
+        m_b.l2_force_rel < 1e-12 && m_f.l2_force_rel < 2e-3 && m_f8.l2_force_rel < 2e-4,
+        "coincident mismatch: bh={m_b:?}, fmm6={m_f:?}, fmm8={m_f8:?}"
+    );
+}
+
+// ============================================================================
+// 6. Symplectic Time Integration & Conservation Regression Tests
+// ============================================================================
+
+#[test]
+fn integrator_kepler_orbit_conservation_and_periodicity() {
+    let m1: f64 = 1.0;
+    let m2: f64 = 0.5;
+    let a: f64 = 1.0;
+    let e: f64 = 0.5;
+    let g: f64 = 1.0;
+    let period = 2.0 * PI * (a * a * a / (g * (m1 + m2))).sqrt();
+
+    let p0 = ic::two_body_kepler(m1, m2, a, e, g);
+    let init_r0 = p0.pos(0);
+    let init_r1 = p0.pos(1);
+
+    let mut sim = Simulation::new(
+        p0,
+        SimParams {
+            g,
+            softening: 0.0,
+            num_threads: Some(1),
+        },
+        DirectSolver::new(),
+    );
+    let d0 = sim.diagnostics();
+
+    // Integrate 3 full periods with 2000 steps per period.
+    let steps_per_period = 2000;
+    let dt = period / steps_per_period as f64;
+    sim.advance(3 * steps_per_period, dt);
+
+    let d1 = sim.diagnostics();
+    let rel_de = (d1.total_energy - d0.total_energy).abs() / d0.total_energy.abs();
+    let rel_dl = (d1.angular_momentum - d0.angular_momentum).norm() / d0.angular_momentum.norm();
+    let pos_err = (sim.particles.pos(0) - init_r0)
+        .norm()
+        .max((sim.particles.pos(1) - init_r1).norm());
+
+    assert!(rel_de < 1e-5, "Kepler energy drift too large: {rel_de:e}");
+    assert!(
+        rel_dl < 1e-12,
+        "Kepler angular momentum drift too large: {rel_dl:e}"
+    );
+    assert!(
+        pos_err < 1e-3,
+        "Kepler periodic return error too large: {pos_err:e}"
+    );
+}
+
+#[test]
+fn integrator_figure_eight_three_body_periodicity() {
+    let period = 6.32591398;
+    let p0 = ic::figure_eight_three_body();
+    let init_positions: Vec<Vec3> = (0..3).map(|i| p0.pos(i)).collect();
+
+    let mut sim = Simulation::new(
+        p0,
+        SimParams {
+            g: 1.0,
+            softening: 0.0,
+            num_threads: Some(1),
+        },
+        DirectSolver::new(),
+    );
+    let d0 = sim.diagnostics();
+
+    let steps = 4000;
+    sim.advance(steps, period / steps as f64);
+    let d1 = sim.diagnostics();
+
+    let rel_de = (d1.total_energy - d0.total_energy).abs() / d0.total_energy.abs();
+    let max_pos_err = (0..3)
+        .map(|i| (sim.particles.pos(i) - init_positions[i]).norm())
+        .fold(0.0_f64, f64::max);
+
+    assert!(rel_de < 1e-5, "Figure-8 energy drift too large: {rel_de:e}");
+    assert!(
+        max_pos_err < 2e-3,
+        "Figure-8 periodic return error too large: {max_pos_err:e}"
+    );
+}
+
+#[test]
+fn integrator_plummer_multi_step_conservation_and_solver_agreement() {
+    let n = 256;
+    let steps = 40;
+    let dt = 0.01;
+    let params = SimParams {
+        g: 1.0,
+        softening: 0.05,
+        num_threads: None,
+    };
+    let p0 = ic::plummer_sphere(n, 1.0, 1.0, 1.0, 2026);
+
+    let mut sim_direct = Simulation::new(p0.clone(), params, DirectSolver::new());
+    let mut sim_bh = Simulation::new(p0.clone(), params, BarnesHutSolver::new(0.4));
+    let mut sim_fmm = Simulation::new(p0, params, FmmSolver::new(6, 0.5));
+
+    let e0_direct = sim_direct.diagnostics().total_energy;
+    let e0_bh = sim_bh.diagnostics().total_energy;
+    let e0_fmm = sim_fmm.diagnostics().total_energy;
+
+    sim_direct.advance(steps, dt);
+    sim_bh.advance(steps, dt);
+    sim_fmm.advance(steps, dt);
+
+    let d_direct = sim_direct.diagnostics();
+    let d_bh = sim_bh.diagnostics();
+    let d_fmm = sim_fmm.diagnostics();
+
+    let de_direct = (d_direct.total_energy - e0_direct).abs() / e0_direct.abs();
+    let de_bh = (d_bh.total_energy - e0_bh).abs() / e0_bh.abs();
+    let de_fmm = (d_fmm.total_energy - e0_fmm).abs() / e0_fmm.abs();
+
+    assert!(
+        de_direct < 5e-4,
+        "Direct energy conservation failed: {de_direct:e}"
+    );
+    assert!(
+        de_bh < 5e-3,
+        "Barnes-Hut energy conservation failed: {de_bh:e}"
+    );
+    assert!(
+        de_fmm < 1e-3,
+        "FMM energy conservation failed: {de_fmm:e}"
+    );
+
+    // Compare RMS position deviation of FMM vs Direct after 40 timesteps.
+    let mut fmm_pos_err2 = 0.0;
+    let mut bh_pos_err2 = 0.0;
+    for i in 0..n {
+        fmm_pos_err2 += (sim_fmm.particles.pos(i) - sim_direct.particles.pos(i)).norm_sq();
+        bh_pos_err2 += (sim_bh.particles.pos(i) - sim_direct.particles.pos(i)).norm_sq();
+    }
+    let fmm_rms_pos = (fmm_pos_err2 / n as f64).sqrt();
+    let bh_rms_pos = (bh_pos_err2 / n as f64).sqrt();
+
+    assert!(
+        fmm_rms_pos < 1e-4,
+        "FMM 40-step RMS trajectory drift vs Direct too large: {fmm_rms_pos:e}"
+    );
+    assert!(
+        bh_rms_pos < 2e-3,
+        "Barnes-Hut 40-step RMS trajectory drift vs Direct too large: {bh_rms_pos:e}"
+    );
+}
