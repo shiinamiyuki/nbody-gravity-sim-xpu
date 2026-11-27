@@ -844,3 +844,130 @@ fn disk_galaxy_bulge_has_no_outer_shell_pileup() {
         "outer bulge shell pileup detected: shell={shell_count}, inner_band={inner_band_count}"
     );
 }
+
+// ============================================================================
+// 9. Custom Scene (.npy / .csv) & Seamless Trajectory Resume Regression Tests
+// ============================================================================
+
+#[test]
+fn resume_trajectory_matches_uninterrupted_run_byte_for_byte() {
+    use nbody_gravity_sim::export::BinaryTrajectoryWriter;
+    use nbody_gravity_sim::scene::{
+        Checkpoint, load_checkpoint, load_particles_npy, save_checkpoint, save_particles_npy,
+    };
+    use std::fs;
+
+    let tmp = std::env::temp_dir();
+    let pid = std::process::id();
+    let npy_path = tmp.join(format!("nbody_resume_scene_{pid}.npy"));
+    let full_nbody = tmp.join(format!("nbody_resume_full_{pid}.nbody"));
+    let split_nbody = tmp.join(format!("nbody_resume_split_{pid}.nbody"));
+    let ckpt_path = tmp.join(format!("nbody_resume_split_{pid}.nbody.ckpt"));
+
+    // 1. Export initial scene to .npy (same layout as Python np.save) and reload it.
+    let p0 = ic::plummer_sphere(64, 1.5, 0.9, 1.2, 2026);
+    save_particles_npy(&npy_path, &p0).unwrap();
+    let loaded_p0 = load_particles_npy(&npy_path).unwrap();
+
+    let params = SimParams {
+        g: 1.2,
+        softening: 0.04,
+        num_threads: Some(1),
+    };
+    let dt = 0.015;
+    let stride: u64 = 3;
+    // Deliberately choose part1 not divisible by stride (10 % 3 == 1) to test stride alignment!
+    let steps_part1 = 10;
+    let steps_part2 = 11;
+    let total_steps = steps_part1 + steps_part2;
+
+    // 2. Reference: single uninterrupted run.
+    let mut sim_full = Simulation::new(p0, params, DirectSolver::new());
+    let mut w_full = BinaryTrajectoryWriter::create(&full_nbody, sim_full.particles.len(), 0).unwrap();
+    w_full
+        .write_frame(&sim_full.diagnostics(), &sim_full.particles)
+        .unwrap();
+    for _ in 0..total_steps {
+        sim_full.step(dt);
+        if sim_full.step_count.is_multiple_of(stride) {
+            w_full
+                .write_frame(&sim_full.diagnostics(), &sim_full.particles)
+                .unwrap();
+        }
+    }
+    let full_frames = w_full.finish().unwrap();
+
+    // 3. Split run: Part 1 from .npy -> save .nbody + .ckpt.
+    let mut sim_p1 = Simulation::new(loaded_p0, params, DirectSolver::new());
+    let mut w_p1 = BinaryTrajectoryWriter::create(&split_nbody, sim_p1.particles.len(), 0).unwrap();
+    w_p1.write_frame(&sim_p1.diagnostics(), &sim_p1.particles)
+        .unwrap();
+    for _ in 0..steps_part1 {
+        sim_p1.step(dt);
+        if sim_p1.step_count.is_multiple_of(stride) {
+            w_p1.write_frame(&sim_p1.diagnostics(), &sim_p1.particles)
+                .unwrap();
+        }
+    }
+    w_p1.finish().unwrap();
+    save_checkpoint(
+        &ckpt_path,
+        &Checkpoint {
+            particles: sim_p1.particles,
+            time: sim_p1.time,
+            step_count: sim_p1.step_count,
+            g: sim_p1.params.g,
+            softening: sim_p1.params.softening,
+        },
+    )
+    .unwrap();
+
+    // 4. Split run: Part 2 resume from .ckpt & append in-place to .nbody.
+    let ckpt = load_checkpoint(&ckpt_path).unwrap();
+    let mut sim_p2 = Simulation::from_state(
+        ckpt.particles,
+        SimParams {
+            g: ckpt.g,
+            softening: ckpt.softening,
+            num_threads: Some(1),
+        },
+        DirectSolver::new(),
+        ckpt.time,
+        ckpt.step_count,
+    );
+    let mut w_p2 = BinaryTrajectoryWriter::open_append(&split_nbody, sim_p2.particles.len()).unwrap();
+    assert_eq!(w_p2.frames_written(), 4); // frames at steps 0, 3, 6, 9
+    assert!((w_p2.last_frame_time().unwrap() - 9.0 * dt).abs() < 1e-14);
+    for _ in 0..steps_part2 {
+        sim_p2.step(dt);
+        if sim_p2.step_count.is_multiple_of(stride) {
+            w_p2.write_frame(&sim_p2.diagnostics(), &sim_p2.particles)
+                .unwrap();
+        }
+    }
+    let split_frames = w_p2.finish().unwrap();
+
+    // 5. Verify bit-exact state and byte-for-byte identical .nbody trajectory!
+    assert_eq!(split_frames, full_frames);
+    assert_eq!(sim_p2.step_count, sim_full.step_count);
+    assert_eq!(sim_p2.time.to_bits(), sim_full.time.to_bits());
+    assert_eq!(sim_p2.particles.x, sim_full.particles.x);
+    assert_eq!(sim_p2.particles.y, sim_full.particles.y);
+    assert_eq!(sim_p2.particles.z, sim_full.particles.z);
+    assert_eq!(sim_p2.particles.vx, sim_full.particles.vx);
+    assert_eq!(sim_p2.particles.vy, sim_full.particles.vy);
+    assert_eq!(sim_p2.particles.vz, sim_full.particles.vz);
+    assert_eq!(sim_p2.particles.mass, sim_full.particles.mass);
+
+    let full_bytes = fs::read(&full_nbody).unwrap();
+    let split_bytes = fs::read(&split_nbody).unwrap();
+    assert_eq!(
+        split_bytes, full_bytes,
+        "resumed .nbody trajectory must be byte-for-byte identical to uninterrupted run"
+    );
+
+    let _ = fs::remove_file(&npy_path);
+    let _ = fs::remove_file(&full_nbody);
+    let _ = fs::remove_file(&split_nbody);
+    let _ = fs::remove_file(&ckpt_path);
+}

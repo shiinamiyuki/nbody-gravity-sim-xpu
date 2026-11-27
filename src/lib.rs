@@ -4,10 +4,16 @@ pub mod export;
 pub mod ic;
 pub mod octree;
 pub mod parallel;
+pub mod scene;
 pub mod server;
 pub mod sim;
 pub mod solver;
 pub mod types;
+
+pub use scene::{
+    Checkpoint, default_checkpoint_path, load_checkpoint, load_particles, load_particles_csv,
+    load_particles_npy, save_checkpoint, save_particles_npy,
+};
 
 pub use sim::{SimDiagnostics, Simulation};
 #[cfg(feature = "cuda")]

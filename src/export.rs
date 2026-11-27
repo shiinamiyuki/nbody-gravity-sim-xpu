@@ -1,5 +1,5 @@
-use std::fs::File;
-use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::sim::SimDiagnostics;
@@ -28,6 +28,7 @@ pub struct BinaryTrajectoryWriter {
     writer: BufWriter<File>,
     n_particles: usize,
     frames_written: u64,
+    last_frame_time: Option<f64>,
     frame_buf: Vec<u8>,
 }
 
@@ -47,7 +48,84 @@ impl BinaryTrajectoryWriter {
             writer,
             n_particles,
             frames_written: 0,
+            last_frame_time: None,
             frame_buf: Vec::with_capacity(32 + n_particles * 16),
+        })
+    }
+
+    /// Open an existing `NBOD` v2 trajectory file for seamless frame appending.
+    ///
+    /// Validates magic, version, and particle count, trims any incomplete trailing
+    /// frame bytes if a prior run ended mid-frame, and positions the writer right
+    /// after the last complete frame.
+    pub fn open_append(path: impl AsRef<Path>, expected_n_particles: usize) -> io::Result<Self> {
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        let file_len = file.metadata()?.len();
+        if file_len < 24 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trajectory file is smaller than 24-byte NBOD header",
+            ));
+        }
+
+        let mut header = [0u8; 24];
+        file.read_exact(&mut header)?;
+        if &header[0..4] != NBODY_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid trajectory magic header (expected 'NBOD')",
+            ));
+        }
+        let version = u32::from_le_bytes(header[4..8].try_into().unwrap());
+        if version != NBODY_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("cannot append to NBOD v{version} trajectory (expected v{NBODY_VERSION})"),
+            ));
+        }
+        let n_u64 = u64::from_le_bytes(header[8..16].try_into().unwrap());
+        if n_u64 != expected_n_particles as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "trajectory particle count mismatch: file has {n_u64}, checkpoint has {expected_n_particles}"
+                ),
+            ));
+        }
+        let header_frames = u64::from_le_bytes(header[16..24].try_into().unwrap());
+        let frame_bytes = (expected_n_particles as u64)
+            .checked_mul(16)
+            .and_then(|v| v.checked_add(32))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame byte size overflow"))?;
+
+        let complete_frames = (file_len - 24) / frame_bytes;
+        let existing_frames = if header_frames == 0 || header_frames > complete_frames {
+            complete_frames
+        } else {
+            header_frames
+        };
+        let valid_end = 24 + existing_frames * frame_bytes;
+        if file_len != valid_end {
+            file.set_len(valid_end)?;
+        }
+
+        let last_frame_time = if existing_frames > 0 {
+            let last_off = 24 + (existing_frames - 1) * frame_bytes;
+            file.seek(SeekFrom::Start(last_off))?;
+            let mut t_bytes = [0u8; 8];
+            file.read_exact(&mut t_bytes)?;
+            Some(f64::from_le_bytes(t_bytes))
+        } else {
+            None
+        };
+
+        file.seek(SeekFrom::Start(valid_end))?;
+        Ok(Self {
+            writer: BufWriter::with_capacity(1 << 20, file),
+            n_particles: expected_n_particles,
+            frames_written: existing_frames,
+            last_frame_time,
+            frame_buf: Vec::with_capacity(32 + expected_n_particles * 16),
         })
     }
 
@@ -89,6 +167,7 @@ impl BinaryTrajectoryWriter {
 
         self.writer.write_all(&self.frame_buf)?;
         self.frames_written += 1;
+        self.last_frame_time = Some(diag.time);
         Ok(())
     }
 
@@ -104,6 +183,10 @@ impl BinaryTrajectoryWriter {
 
     pub fn frames_written(&self) -> u64 {
         self.frames_written
+    }
+
+    pub fn last_frame_time(&self) -> Option<f64> {
+        self.last_frame_time
     }
 }
 

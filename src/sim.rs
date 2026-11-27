@@ -36,14 +36,25 @@ pub struct Simulation<S: GravitySolver> {
 
 impl<S: GravitySolver> Simulation<S> {
     pub fn new(particles: Particles, params: SimParams, solver: S) -> Self {
+        Self::from_state(particles, params, solver, 0.0, 0)
+    }
+
+    /// Construct a simulation starting from an existing state at `time` and `step_count`.
+    pub fn from_state(
+        particles: Particles,
+        params: SimParams,
+        solver: S,
+        time: f64,
+        step_count: u64,
+    ) -> Self {
         let forces = solver.compute_forces(&particles, &params);
         Self {
             particles,
             forces,
             params,
             solver,
-            time: 0.0,
-            step_count: 0,
+            time,
+            step_count,
         }
     }
 
