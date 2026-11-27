@@ -4,6 +4,7 @@ pub mod export;
 pub mod ic;
 pub mod octree;
 pub mod parallel;
+pub mod server;
 pub mod sim;
 pub mod solver;
 pub mod types;

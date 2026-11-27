@@ -1,21 +1,29 @@
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use crate::sim::SimDiagnostics;
 use crate::types::Particles;
 
-/// Compact binary trajectory writer (`NBOD` format) designed for large-scale
-/// simulation export and direct streaming into an HTML/WebGL viewer.
+/// Binary magic header for N-body trajectory files.
+pub const NBODY_MAGIC: &[u8; 4] = b"NBOD";
+/// Current binary trajectory format version.
+pub const NBODY_VERSION: u32 = 2;
+
+/// Compact binary trajectory writer (`NBOD` v2) designed for ultra-large-scale
+/// simulation export and zero-copy WebGL2 streaming in the HTML visualizer.
 ///
 /// Header (24 bytes, little-endian):
 /// - Magic: `b"NBOD"` (4 bytes)
-/// - Version: `u32` = `1` (4 bytes)
+/// - Version: `u32` = `2` (4 bytes)
 /// - Particle count `N`: `u64` (8 bytes)
-/// - Frame count `F`: `u64` (8 bytes, patched or written on finalize; `0` until closed if streaming)
+/// - Frame count `F`: `u64` (8 bytes, patched automatically on `finish()`)
 ///
-/// Each frame:
-/// - `time`: `f64` (8 bytes)
-/// - `N` records of `(x: f32, y: f32, z: f32, mass: f32)` (16 bytes each)
+/// Each frame (`32 + 16 * N` bytes):
+/// - Frame diagnostics header (32 bytes):
+///   `time: f64`, `kinetic_energy: f64`, `potential_energy: f64`, `total_energy: f64`
+/// - `N` particle records (`16` bytes each, ready for WebGL2 `Float32Array` VBO):
+///   `(x: f32, y: f32, z: f32, speed: f32)`
 pub struct BinaryTrajectoryWriter {
     writer: BufWriter<File>,
     n_particles: usize,
@@ -23,11 +31,15 @@ pub struct BinaryTrajectoryWriter {
 }
 
 impl BinaryTrajectoryWriter {
-    pub fn create(path: impl AsRef<Path>, n_particles: usize, expected_frames: u64) -> io::Result<Self> {
+    pub fn create(
+        path: impl AsRef<Path>,
+        n_particles: usize,
+        expected_frames: u64,
+    ) -> io::Result<Self> {
         let file = File::create(path)?;
         let mut writer = BufWriter::new(file);
-        writer.write_all(b"NBOD")?;
-        writer.write_all(&1u32.to_le_bytes())?;
+        writer.write_all(NBODY_MAGIC)?;
+        writer.write_all(&NBODY_VERSION.to_le_bytes())?;
         writer.write_all(&(n_particles as u64).to_le_bytes())?;
         writer.write_all(&expected_frames.to_le_bytes())?;
         Ok(Self {
@@ -37,21 +49,35 @@ impl BinaryTrajectoryWriter {
         })
     }
 
-    pub fn write_frame(&mut self, time: f64, particles: &Particles) -> io::Result<()> {
+    pub fn write_frame(&mut self, diag: &SimDiagnostics, particles: &Particles) -> io::Result<()> {
         assert_eq!(particles.len(), self.n_particles);
-        self.writer.write_all(&time.to_le_bytes())?;
+        self.writer.write_all(&diag.time.to_le_bytes())?;
+        self.writer.write_all(&diag.kinetic_energy.to_le_bytes())?;
+        self.writer.write_all(&diag.potential_energy.to_le_bytes())?;
+        self.writer.write_all(&diag.total_energy.to_le_bytes())?;
+
         for i in 0..self.n_particles {
+            let speed = (particles.vx[i] * particles.vx[i]
+                + particles.vy[i] * particles.vy[i]
+                + particles.vz[i] * particles.vz[i])
+                .sqrt();
             self.writer.write_all(&(particles.x[i] as f32).to_le_bytes())?;
             self.writer.write_all(&(particles.y[i] as f32).to_le_bytes())?;
             self.writer.write_all(&(particles.z[i] as f32).to_le_bytes())?;
-            self.writer.write_all(&(particles.mass[i] as f32).to_le_bytes())?;
+            self.writer.write_all(&(speed as f32).to_le_bytes())?;
         }
         self.frames_written += 1;
         Ok(())
     }
 
-    pub fn flush(&mut self) -> io::Result<()> {
-        self.writer.flush()
+    /// Flush buffered bytes and patch the exact frame count into the file header.
+    pub fn finish(mut self) -> io::Result<u64> {
+        self.writer.flush()?;
+        let mut file = self.writer.into_inner().map_err(|e| e.into_error())?;
+        file.seek(SeekFrom::Start(16))?;
+        file.write_all(&self.frames_written.to_le_bytes())?;
+        file.flush()?;
+        Ok(self.frames_written)
     }
 
     pub fn frames_written(&self) -> u64 {

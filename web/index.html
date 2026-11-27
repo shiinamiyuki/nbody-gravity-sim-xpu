@@ -1,0 +1,1731 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>N-Body Gravity Simulator — WebGL2 Visualizer</title>
+<style>
+  :root {
+    --bg: #05070e;
+    --panel: rgba(12, 16, 28, 0.78);
+    --panel-border: rgba(130, 165, 255, 0.18);
+    --text: #e6edf7;
+    --muted: #8b9bb8;
+    --accent: #58a6ff;
+    --accent-2: #f0b429;
+    --good: #3fb950;
+    --danger: #f85149;
+    --radius: 12px;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Inter", sans-serif;
+    font-size: 13px;
+    user-select: none;
+  }
+
+  #gl-canvas {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    cursor: grab;
+  }
+  #gl-canvas:active { cursor: grabbing; }
+
+  .hud {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    transition: opacity 0.2s ease;
+  }
+  .hud.hidden { opacity: 0; }
+  .hud.hidden * { pointer-events: none !important; }
+
+  .panel {
+    pointer-events: auto;
+    background: var(--panel);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border: 1px solid var(--panel-border);
+    border-radius: var(--radius);
+    box-shadow: 0 10px 36px rgba(0, 0, 0, 0.55);
+  }
+
+  /* Top-left title & telemetry */
+  .top-left {
+    position: fixed;
+    top: 16px;
+    left: 16px;
+    padding: 12px 16px;
+    min-width: 280px;
+    max-width: 340px;
+  }
+  .title-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 6px;
+  }
+  .title {
+    font-size: 15px;
+    font-weight: 650;
+    letter-spacing: 0.01em;
+    color: #fff;
+  }
+  .badge {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(88, 166, 255, 0.16);
+    border: 1px solid rgba(88, 166, 255, 0.35);
+    color: #8cc4ff;
+    white-space: nowrap;
+  }
+  .badge.preview {
+    background: rgba(240, 180, 41, 0.16);
+    border-color: rgba(240, 180, 41, 0.38);
+    color: #f6cd61;
+  }
+  .file-name {
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 10px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .stats-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+  }
+  .stat {
+    background: rgba(255, 255, 255, 0.035);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 8px;
+    padding: 6px 8px;
+  }
+  .stat-label {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+  }
+  .stat-value {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 13px;
+    font-weight: 600;
+    margin-top: 2px;
+    color: #fff;
+  }
+
+  /* Energy chart panel (bottom-left above timeline) */
+  .energy-panel {
+    position: fixed;
+    left: 16px;
+    bottom: 86px;
+    width: 340px;
+    padding: 12px 14px;
+  }
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 8px;
+  }
+  .section-title {
+    font-size: 11px;
+    font-weight: 650;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    color: var(--muted);
+  }
+  .legend {
+    display: flex;
+    gap: 10px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .legend span { display: inline-flex; align-items: center; gap: 4px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  #energy-canvas {
+    width: 100%;
+    height: 92px;
+    display: block;
+    border-radius: 6px;
+    background: rgba(3, 5, 11, 0.65);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+  }
+  .energy-metrics {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 8px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+  .energy-metrics strong { color: var(--text); font-weight: 600; }
+  .energy-metrics strong.good { color: var(--good); }
+
+  /* Right control sidebar */
+  .controls {
+    position: fixed;
+    top: 16px;
+    right: 16px;
+    width: 276px;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    max-height: calc(100vh - 104px);
+    overflow-y: auto;
+  }
+  .btn-row {
+    display: flex;
+    gap: 8px;
+  }
+  button, select {
+    font: inherit;
+    color: var(--text);
+    background: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    border-radius: 8px;
+    padding: 7px 10px;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  button:hover, select:hover {
+    background: rgba(255, 255, 255, 0.13);
+    border-color: rgba(130, 165, 255, 0.4);
+  }
+  button.primary {
+    background: rgba(88, 166, 255, 0.22);
+    border-color: rgba(88, 166, 255, 0.55);
+    color: #cfe6ff;
+    font-weight: 600;
+    flex: 1;
+  }
+  button.primary:hover { background: rgba(88, 166, 255, 0.34); }
+  button.active {
+    background: rgba(88, 166, 255, 0.26);
+    border-color: rgba(88, 166, 255, 0.65);
+    color: #fff;
+  }
+
+  .control-group {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .control-label {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .control-label span.val {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: var(--text);
+  }
+
+  input[type="range"] {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 5px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.14);
+    outline: none;
+    cursor: pointer;
+  }
+  input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--accent);
+    border: 2px solid #fff;
+    box-shadow: 0 0 8px rgba(88, 166, 255, 0.6);
+  }
+
+  select { width: 100%; background-color: rgba(16, 22, 38, 0.95); }
+
+  .toggle-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+  .toggle-grid button {
+    font-size: 11.5px;
+    padding: 6px 8px;
+  }
+
+  .remote-box {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 9px 10px;
+    border-radius: 9px;
+    background: rgba(88, 166, 255, 0.07);
+    border: 1px solid rgba(88, 166, 255, 0.24);
+  }
+  .remote-box.hidden { display: none; }
+  .remote-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    font-weight: 650;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: #9ecbff;
+  }
+  .icon-btn {
+    padding: 3px 7px;
+    font-size: 11px;
+    line-height: 1.2;
+  }
+  .progress-wrap {
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.12);
+    overflow: hidden;
+    display: none;
+  }
+  .progress-wrap.visible { display: block; }
+  .progress-bar {
+    height: 100%;
+    width: 0%;
+    background: var(--accent);
+    transition: width 0.08s linear;
+  }
+  .remote-status {
+    font-size: 11px;
+    color: var(--muted);
+    min-height: 14px;
+  }
+
+  .hint-box {
+    font-size: 11px;
+    line-height: 1.5;
+    color: var(--muted);
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 8px;
+    padding: 8px 10px;
+  }
+  .hint-box code {
+    display: block;
+    margin-top: 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 10.5px;
+    color: #9ecbff;
+    word-break: break-all;
+    user-select: text;
+  }
+
+  /* Bottom playback timeline */
+  .playback {
+    position: fixed;
+    left: 16px;
+    right: 16px;
+    bottom: 16px;
+    padding: 10px 16px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .play-btn {
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    font-size: 14px;
+    padding: 0;
+    flex-shrink: 0;
+  }
+  .step-btn {
+    padding: 6px 10px;
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+  .timeline-wrap {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .timeline-meta {
+    display: flex;
+    justify-content: space-between;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+  .speed-select {
+    width: auto;
+    padding: 6px 8px;
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+
+  /* Drag and drop overlay */
+  #drop-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(8, 14, 30, 0.86);
+    border: 3px dashed var(--accent);
+    display: none;
+    place-items: center;
+    z-index: 100;
+    pointer-events: none;
+  }
+  #drop-overlay.visible { display: grid; }
+  .drop-card {
+    text-align: center;
+    padding: 32px 44px;
+    border-radius: 16px;
+    background: rgba(16, 24, 44, 0.9);
+    border: 1px solid rgba(88, 166, 255, 0.4);
+  }
+  .drop-card h2 { font-size: 20px; margin-bottom: 8px; color: #fff; }
+  .drop-card p { color: var(--muted); }
+
+  /* Floating subtle shortcut pill when HUD hidden */
+  #hud-restore {
+    position: fixed;
+    top: 16px;
+    right: 16px;
+    padding: 6px 12px;
+    font-size: 11.5px;
+    display: none;
+    z-index: 20;
+  }
+  #hud-restore.visible { display: block; }
+
+  #file-input { display: none; }
+
+  @media (max-width: 760px) {
+    .energy-panel { display: none; }
+    .controls { width: 220px; }
+  }
+</style>
+</head>
+<body>
+  <canvas id="gl-canvas"></canvas>
+
+  <div id="hud" class="hud">
+    <!-- Top-Left Telemetry -->
+    <div class="panel top-left">
+      <div class="title-row">
+        <div class="title">N-Body Gravity Visualizer</div>
+        <div id="mode-badge" class="badge preview">Preview</div>
+      </div>
+      <div id="file-label" class="file-name">Built-in synthetic galaxy collision (drop .nbody to load)</div>
+      <div class="stats-grid">
+        <div class="stat">
+          <div class="stat-label">Particles</div>
+          <div id="stat-n" class="stat-value">0</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Sim Time</div>
+          <div id="stat-time" class="stat-value">0.000</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">FPS</div>
+          <div id="stat-fps" class="stat-value">--</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom-Left Energy Conservation Panel -->
+    <div id="energy-panel" class="panel energy-panel">
+      <div class="section-head">
+        <div class="section-title">Energy Conservation</div>
+        <div class="legend">
+          <span><i class="dot" style="background:#56d4dd"></i>K</span>
+          <span><i class="dot" style="background:#ff7b72"></i>U</span>
+          <span><i class="dot" style="background:#f0b429"></i>E</span>
+        </div>
+      </div>
+      <canvas id="energy-canvas" width="620" height="184"></canvas>
+      <div class="energy-metrics">
+        <div>|&Delta;E/E&#8320;|: <strong id="stat-de" class="good">0.00e+0</strong></div>
+        <div>Virial 2K/|U|: <strong id="stat-virial">1.000</strong></div>
+      </div>
+    </div>
+
+    <!-- Right Controls -->
+    <div class="panel controls">
+      <div id="remote-box" class="remote-box hidden">
+        <div class="remote-head">
+          <span>Remote Server Files</span>
+          <button id="btn-refresh-remote" class="icon-btn" title="Rescan remote .nbody files">&#8635; Refresh</button>
+        </div>
+        <select id="sel-remote-file"></select>
+        <div class="btn-row">
+          <button id="btn-load-remote" class="primary">Load Selected</button>
+        </div>
+        <div id="remote-progress-wrap" class="progress-wrap">
+          <div id="remote-progress-bar" class="progress-bar"></div>
+        </div>
+        <div id="remote-status" class="remote-status"></div>
+      </div>
+
+      <div class="btn-row">
+        <button id="btn-open" class="primary">Open Local .nbody</button>
+        <button id="btn-reset-cam" title="Reset camera (R)">Reset</button>
+      </div>
+      <input id="file-input" type="file" accept=".nbody,application/octet-stream" />
+
+      <div class="control-group">
+        <div class="control-label"><span>Color Palette</span></div>
+        <select id="sel-palette">
+          <option value="0">Velocity — Blackbody</option>
+          <option value="1">Velocity — Plasma</option>
+          <option value="2">Radius — Core to Halo</option>
+          <option value="3">Pure Starlight</option>
+        </select>
+      </div>
+
+      <div class="control-group">
+        <div class="control-label">
+          <span>Point Size</span>
+          <span id="val-size" class="val">3.2</span>
+        </div>
+        <input id="rng-size" type="range" min="0.8" max="14" step="0.2" value="3.2" />
+      </div>
+
+      <div class="control-group">
+        <div class="control-label">
+          <span>Exposure / Glow</span>
+          <span id="val-exposure" class="val">0.85</span>
+        </div>
+        <input id="rng-exposure" type="range" min="0.1" max="3.0" step="0.05" value="0.85" />
+      </div>
+
+      <div class="control-group">
+        <div class="control-label">
+          <span>Color Gain</span>
+          <span id="val-gain" class="val">1.00</span>
+        </div>
+        <input id="rng-gain" type="range" min="0.2" max="4.0" step="0.05" value="1.0" />
+      </div>
+
+      <div class="toggle-grid">
+        <button id="btn-additive" class="active">Additive Glow</button>
+        <button id="btn-interp" class="active">GPU Interp</button>
+        <button id="btn-grid" class="active">Axes &amp; Grid</button>
+        <button id="btn-orbit">Auto Orbit</button>
+      </div>
+
+      <div class="hint-box">
+        <div><strong>Controls:</strong> Drag orbit &middot; Right-drag/Shift pan &middot; Wheel zoom &middot; <strong>Space</strong> play &middot; <strong>H</strong> hide HUD</div>
+        <div style="margin-top:6px;"><strong>Export from Rust:</strong>
+          <code>cargo run --release -- run bh 10000 1200 0.02 collide.nbody collide 4</code>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom Playback Timeline -->
+    <div class="panel playback">
+      <button id="btn-play" class="play-btn primary" title="Play / Pause (Space)">&#10074;&#10074;</button>
+      <button id="btn-prev" class="step-btn" title="Previous frame (&larr;)">&larr;</button>
+      <button id="btn-next" class="step-btn" title="Next frame (&rarr;)">&rarr;</button>
+      <div class="timeline-wrap">
+        <div class="timeline-meta">
+          <span id="lbl-frame">Frame 0 / 0</span>
+          <span id="lbl-time">t = 0.0000</span>
+        </div>
+        <input id="rng-frame" type="range" min="0" max="1" step="0.01" value="0" />
+      </div>
+      <select id="sel-speed" class="speed-select" title="Playback speed (frames/sec)">
+        <option value="5">5 fps</option>
+        <option value="15">15 fps</option>
+        <option value="30" selected>30 fps</option>
+        <option value="60">60 fps</option>
+        <option value="120">120 fps</option>
+      </select>
+      <button id="btn-loop" class="step-btn active" title="Toggle loop">Loop</button>
+    </div>
+  </div>
+
+  <button id="hud-restore" class="panel">Show HUD (H)</button>
+
+  <div id="drop-overlay">
+    <div class="drop-card">
+      <h2>Drop .nbody Trajectory</h2>
+      <p>Supports NBOD v1 &amp; v2 binary files exported by nbody-gravity-sim</p>
+    </div>
+  </div>
+
+<script>
+(() => {
+  "use strict";
+
+  // ===========================================================================
+  // 1. Minimal 3D Matrix Math (Column-major Float32Array for WebGL2)
+  // ===========================================================================
+  function mat4Perspective(fovRad, aspect, near, far) {
+    const f = 1.0 / Math.tan(fovRad * 0.5);
+    const nf = 1.0 / (near - far);
+    const out = new Float32Array(16);
+    out[0] = f / aspect;
+    out[5] = f;
+    out[10] = (far + near) * nf;
+    out[11] = -1;
+    out[14] = 2 * far * near * nf;
+    return out;
+  }
+
+  function mat4LookAt(eye, target, up) {
+    let zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
+    let zlen = Math.hypot(zx, zy, zz) || 1;
+    zx /= zlen; zy /= zlen; zz /= zlen;
+
+    let xx = up[1] * zz - up[2] * zy;
+    let xy = up[2] * zx - up[0] * zz;
+    let xz = up[0] * zy - up[1] * zx;
+    let xlen = Math.hypot(xx, xy, xz) || 1;
+    xx /= xlen; xy /= xlen; xz /= xlen;
+
+    const yx = zy * xz - zz * xy;
+    const yy = zz * xx - zx * xz;
+    const yz = zx * xy - zy * xx;
+
+    const out = new Float32Array(16);
+    out[0] = xx; out[1] = yx; out[2] = zx; out[3] = 0;
+    out[4] = xy; out[5] = yy; out[6] = zy; out[7] = 0;
+    out[8] = xz; out[9] = yz; out[10] = zz; out[11] = 0;
+    out[12] = -(xx * eye[0] + xy * eye[1] + xz * eye[2]);
+    out[13] = -(yx * eye[0] + yy * eye[1] + yz * eye[2]);
+    out[14] = -(zx * eye[0] + zy * eye[1] + zz * eye[2]);
+    out[15] = 1;
+    return out;
+  }
+
+  // ===========================================================================
+  // 2. Binary NBOD v1 / v2 Parser (Zero-Copy Float32Array Views)
+  // ===========================================================================
+  function parseNbodyBuffer(buffer, label) {
+    if (buffer.byteLength < 24) {
+      throw new Error("File is too small to be a valid .nbody trajectory.");
+    }
+    const dv = new DataView(buffer);
+    const magic = String.fromCharCode(
+      dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3)
+    );
+    if (magic !== "NBOD") {
+      throw new Error(`Invalid magic header '${magic}' (expected 'NBOD').`);
+    }
+    const version = dv.getUint32(4, true);
+    if (version !== 1 && version !== 2) {
+      throw new Error(`Unsupported NBOD version ${version}.`);
+    }
+    const nParticles = Number(dv.getBigUint64(8, true));
+    let nFrames = Number(dv.getBigUint64(16, true));
+
+    const frameHeaderBytes = version === 2 ? 32 : 8;
+    const frameBytes = frameHeaderBytes + nParticles * 16;
+    const availableFrames = Math.floor((buffer.byteLength - 24) / frameBytes);
+    if (nFrames === 0 || nFrames > availableFrames) {
+      nFrames = availableFrames;
+    }
+    if (nFrames <= 0 || nParticles <= 0) {
+      throw new Error("Trajectory contains zero frames or particles.");
+    }
+
+    const times = new Float64Array(nFrames);
+    const kinetic = version === 2 ? new Float64Array(nFrames) : null;
+    const potential = version === 2 ? new Float64Array(nFrames) : null;
+    const total = version === 2 ? new Float64Array(nFrames) : null;
+    const frames = new Array(nFrames);
+
+    for (let f = 0; f < nFrames; f++) {
+      const off = 24 + f * frameBytes;
+      times[f] = dv.getFloat64(off, true);
+      if (version === 2) {
+        kinetic[f] = dv.getFloat64(off + 8, true);
+        potential[f] = dv.getFloat64(off + 16, true);
+        total[f] = dv.getFloat64(off + 24, true);
+      }
+      frames[f] = new Float32Array(buffer, off + frameHeaderBytes, nParticles * 4);
+    }
+
+    return buildTrajectoryObject({
+      label,
+      isPreview: false,
+      version,
+      nParticles,
+      nFrames,
+      times,
+      kinetic,
+      potential,
+      total,
+      frames,
+    });
+  }
+
+  function buildTrajectoryObject(raw) {
+    // Sample frame 0 (up to 4096 particles) to compute robust scale & speed percentiles.
+    const f0 = raw.frames[0];
+    const step = Math.max(1, Math.floor(raw.nParticles / 4096));
+    const radii = [];
+    const vals = [];
+    for (let i = 0; i < raw.nParticles; i += step) {
+      const x = f0[i * 4], y = f0[i * 4 + 1], z = f0[i * 4 + 2], w = f0[i * 4 + 3];
+      radii.push(Math.hypot(x, y, z));
+      vals.push(Math.abs(w));
+    }
+    radii.sort((a, b) => a - b);
+    vals.sort((a, b) => a - b);
+
+    const p90Radius = radii[Math.floor(radii.length * 0.90)] || 2.0;
+    const p95Val = vals[Math.floor(vals.length * 0.95)] || 1.0;
+
+    return {
+      ...raw,
+      sceneRadius: Math.max(p90Radius, 0.5),
+      valScale: Math.max(p95Val, 1e-4),
+    };
+  }
+
+  // ===========================================================================
+  // 3. Built-in Real Gravitational N-Body Preview (Velocity Verlet All-Pairs)
+  // ===========================================================================
+  function generatePreviewTrajectory() {
+    // Genuine all-pairs Velocity-Verlet N-body merger of two prograde rotating
+    // disk galaxies (2 heavy galactic cores + 450 mutually gravitating disk stars).
+    const starsPerGal = 225;
+    const nParticles = 2 + 2 * starsPerGal;
+    const totalSteps = 560;
+    const stride = 2;
+    const nFrames = Math.floor(totalSteps / stride) + 1;
+    const dt = 0.04;
+    const eps2 = 0.16 * 0.16;
+
+    let seed = 133742;
+    const rand = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return (seed + 0.5) / 4294967296;
+    };
+
+    const px = new Float64Array(nParticles);
+    const py = new Float64Array(nParticles);
+    const pz = new Float64Array(nParticles);
+    const vx = new Float64Array(nParticles);
+    const vy = new Float64Array(nParticles);
+    const vz = new Float64Array(nParticles);
+    const mass = new Float64Array(nParticles);
+
+    const coreMass = 0.85;
+    const starMass = 0.15 / starsPerGal;
+
+    const rotXY = (x, y, z, tx, ty) => {
+      const sx = Math.sin(tx), cx = Math.cos(tx);
+      const y1 = y * cx - z * sx;
+      const z1 = y * sx + z * cx;
+      const sy = Math.sin(ty), cy = Math.cos(ty);
+      return [x * cy + z1 * sy, y1, -x * sy + z1 * cy];
+    };
+
+    const galaxies = [
+      { cx: -2.9, cy: -1.05, cz: 0.0, vx:  0.17, vy: -0.095, vz: 0.0, tx:  0.38, ty: -0.20, coreIdx: 0 },
+      { cx:  2.9, cy:  1.05, cz: 0.0, vx: -0.17, vy:  0.095, vz: 0.0, tx: -0.42, ty:  0.25, coreIdx: 1 },
+    ];
+
+    let cursor = 2;
+    for (const gal of galaxies) {
+      px[gal.coreIdx] = gal.cx; py[gal.coreIdx] = gal.cy; pz[gal.coreIdx] = gal.cz;
+      vx[gal.coreIdx] = gal.vx; vy[gal.coreIdx] = gal.vy; vz[gal.coreIdx] = gal.vz;
+      mass[gal.coreIdx] = coreMass;
+
+      for (let s = 0; s < starsPerGal; s++) {
+        const r = 0.35 + 1.55 * Math.pow(rand(), 0.78);
+        const phi = rand() * Math.PI * 2;
+        const z0 = (rand() + rand() - 1.0) * 0.06;
+        const lx = r * Math.cos(phi);
+        const ly = r * Math.sin(phi);
+        // Equilibrium circular speed around softened core + enclosed disk mass
+        const mEnc = coreMass + 0.15 * Math.min(1.0, (r - 0.35) / 1.55);
+        const vc = Math.sqrt((mEnc * r * r) / Math.pow(r * r + eps2, 1.5));
+        const lvx = -vc * Math.sin(phi);
+        const lvy =  vc * Math.cos(phi);
+
+        const pRot = rotXY(lx, ly, z0, gal.tx, gal.ty);
+        const vRot = rotXY(lvx, lvy, 0.0, gal.tx, gal.ty);
+
+        px[cursor] = gal.cx + pRot[0];
+        py[cursor] = gal.cy + pRot[1];
+        pz[cursor] = gal.cz + pRot[2];
+        vx[cursor] = gal.vx + vRot[0];
+        vy[cursor] = gal.vy + vRot[1];
+        vz[cursor] = gal.vz + vRot[2];
+        mass[cursor] = starMass;
+        cursor++;
+      }
+    }
+
+    const ax = new Float64Array(nParticles);
+    const ay = new Float64Array(nParticles);
+    const az = new Float64Array(nParticles);
+
+    const computeForces = () => {
+      ax.fill(0); ay.fill(0); az.fill(0);
+      let pot = 0.0;
+      for (let i = 0; i < nParticles; i++) {
+        const xi = px[i], yi = py[i], zi = pz[i], mi = mass[i];
+        let axi = 0, ayi = 0, azi = 0;
+        for (let j = i + 1; j < nParticles; j++) {
+          const dx = px[j] - xi;
+          const dy = py[j] - yi;
+          const dz = pz[j] - zi;
+          const r2 = dx * dx + dy * dy + dz * dz + eps2;
+          const invR = 1.0 / Math.sqrt(r2);
+          const invR3 = invR * invR * invR;
+          const mj = mass[j];
+          pot -= mi * mj * invR;
+          const fj = mj * invR3;
+          axi += dx * fj; ayi += dy * fj; azi += dz * fj;
+          const fi = mi * invR3;
+          ax[j] -= dx * fi; ay[j] -= dy * fi; az[j] -= dz * fi;
+        }
+        ax[i] += axi; ay[i] += ayi; az[i] += azi;
+      }
+      return pot;
+    };
+
+    const times = new Float64Array(nFrames);
+    const kinetic = new Float64Array(nFrames);
+    const potential = new Float64Array(nFrames);
+    const total = new Float64Array(nFrames);
+    const frames = new Array(nFrames);
+
+    const recordFrame = (fi, t, u) => {
+      let k = 0;
+      const arr = new Float32Array(nParticles * 4);
+      for (let i = 0; i < nParticles; i++) {
+        const v2 = vx[i] * vx[i] + vy[i] * vy[i] + vz[i] * vz[i];
+        k += 0.5 * mass[i] * v2;
+        const idx = i * 4;
+        arr[idx]     = px[i];
+        arr[idx + 1] = py[i];
+        arr[idx + 2] = pz[i];
+        arr[idx + 3] = Math.sqrt(v2);
+      }
+      times[fi] = t;
+      kinetic[fi] = k;
+      potential[fi] = u;
+      total[fi] = k + u;
+      frames[fi] = arr;
+    };
+
+    let u = computeForces();
+    recordFrame(0, 0.0, u);
+
+    const halfDt = 0.5 * dt;
+    let frameCursor = 1;
+    for (let step = 1; step <= totalSteps; step++) {
+      for (let i = 0; i < nParticles; i++) {
+        vx[i] += halfDt * ax[i];
+        vy[i] += halfDt * ay[i];
+        vz[i] += halfDt * az[i];
+        px[i] += dt * vx[i];
+        py[i] += dt * vy[i];
+        pz[i] += dt * vz[i];
+      }
+      u = computeForces();
+      for (let i = 0; i < nParticles; i++) {
+        vx[i] += halfDt * ax[i];
+        vy[i] += halfDt * ay[i];
+        vz[i] += halfDt * az[i];
+      }
+      if (step % stride === 0) {
+        recordFrame(frameCursor++, step * dt, u);
+      }
+    }
+
+    return buildTrajectoryObject({
+      label: "Built-in live N-Body preview (452 bodies) — drop a Rust .nbody for 10k-1M+ stars",
+      isPreview: true,
+      version: 2,
+      nParticles,
+      nFrames,
+      times,
+      kinetic,
+      potential,
+      total,
+      frames,
+    });
+  }
+
+  // ===========================================================================
+  // 4. WebGL2 Setup & Shaders
+  // ===========================================================================
+  const canvas = document.getElementById("gl-canvas");
+  const gl = canvas.getContext("webgl2", { antialias: true, alpha: false, powerPreference: "high-performance" });
+  if (!gl) {
+    alert("WebGL2 is required for this visualizer.");
+    return;
+  }
+
+  function compileShader(type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      throw new Error(gl.getShaderInfoLog(sh));
+    }
+    return sh;
+  }
+
+  function createProgram(vsSrc, fsSrc) {
+    const prog = gl.createProgram();
+    gl.attachShader(prog, compileShader(gl.VERTEX_SHADER, vsSrc));
+    gl.attachShader(prog, compileShader(gl.FRAGMENT_SHADER, fsSrc));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(prog));
+    }
+    return prog;
+  }
+
+  // --- Particle program (GPU frame interpolation + perspective point sprite) ---
+  const particleVS = `#version 300 es
+    precision highp float;
+
+    layout(location = 0) in vec4 a_frame0; // xyz, speed
+    layout(location = 1) in vec4 a_frame1; // xyz, speed
+
+    uniform mat4 u_view;
+    uniform mat4 u_proj;
+    uniform float u_alpha;
+    uniform float u_pointSize;
+    uniform float u_projScale;
+    uniform float u_valScale;
+    uniform float u_sceneRadius;
+    uniform float u_colorGain;
+    uniform int u_palette;
+
+    out vec3 v_color;
+
+    vec3 paletteBlackbody(float t) {
+      vec3 c0 = vec3(0.45, 0.08, 0.05);
+      vec3 c1 = vec3(0.95, 0.42, 0.12);
+      vec3 c2 = vec3(1.00, 0.88, 0.62);
+      vec3 c3 = vec3(0.62, 0.85, 1.00);
+      if (t < 0.35) return mix(c0, c1, t / 0.35);
+      if (t < 0.72) return mix(c1, c2, (t - 0.35) / 0.37);
+      return mix(c2, c3, (t - 0.72) / 0.28);
+    }
+
+    vec3 palettePlasma(float t) {
+      vec3 c0 = vec3(0.18, 0.06, 0.52);
+      vec3 c1 = vec3(0.75, 0.18, 0.58);
+      vec3 c2 = vec3(0.98, 0.56, 0.22);
+      vec3 c3 = vec3(0.98, 0.96, 0.55);
+      if (t < 0.33) return mix(c0, c1, t / 0.33);
+      if (t < 0.66) return mix(c1, c2, (t - 0.33) / 0.33);
+      return mix(c2, c3, (t - 0.66) / 0.34);
+    }
+
+    vec3 paletteRadial(float t) {
+      vec3 core = vec3(0.75, 0.96, 1.00);
+      vec3 mid  = vec3(0.32, 0.58, 0.98);
+      vec3 halo = vec3(0.95, 0.62, 0.26);
+      if (t < 0.5) return mix(core, mid, t * 2.0);
+      return mix(mid, halo, (t - 0.5) * 2.0);
+    }
+
+    void main() {
+      vec3 pos = mix(a_frame0.xyz, a_frame1.xyz, u_alpha);
+      float spd = mix(a_frame0.w, a_frame1.w, u_alpha);
+
+      vec4 viewPos = u_view * vec4(pos, 1.0);
+      gl_Position = u_proj * viewPos;
+
+      float dist = max(-viewPos.z, 0.05);
+      gl_PointSize = clamp(u_pointSize * (u_projScale / dist), 1.2, 42.0);
+
+      float sNorm = clamp((spd / u_valScale) * u_colorGain, 0.0, 1.0);
+      float rNorm = clamp((length(pos) / (u_sceneRadius * 1.4)) / max(u_colorGain, 0.1), 0.0, 1.0);
+
+      if (u_palette == 0) {
+        v_color = paletteBlackbody(sNorm);
+      } else if (u_palette == 1) {
+        v_color = palettePlasma(sNorm);
+      } else if (u_palette == 2) {
+        v_color = paletteRadial(rNorm);
+      } else {
+        v_color = mix(vec3(0.76, 0.86, 1.0), vec3(1.0, 0.92, 0.78), sNorm);
+      }
+    }
+  `;
+
+  const particleFS = `#version 300 es
+    precision highp float;
+
+    in vec3 v_color;
+    uniform float u_exposure;
+    uniform int u_additive;
+    out vec4 outColor;
+
+    void main() {
+      vec2 p = gl_PointCoord * 2.0 - 1.0;
+      float r2 = dot(p, p);
+      if (r2 > 1.0) discard;
+
+      // Soft astrophysical star sprite (bright Gaussian core + subtle halo)
+      float glow = exp(-r2 * 4.8) + 0.30 * exp(-r2 * 1.6);
+      float alpha = clamp(glow * u_exposure, 0.0, 1.0);
+      if (u_additive == 1) {
+        outColor = vec4(v_color * glow * u_exposure, alpha);
+      } else {
+        outColor = vec4(v_color * (0.65 + 0.55 * glow), alpha);
+      }
+    }
+  `;
+
+  // --- Reference grid & XYZ axes program ---
+  const lineVS = `#version 300 es
+    precision highp float;
+    layout(location = 0) in vec3 a_pos;
+    layout(location = 1) in vec4 a_col;
+    uniform mat4 u_view;
+    uniform mat4 u_proj;
+    out vec4 v_col;
+    void main() {
+      gl_Position = u_proj * u_view * vec4(a_pos, 1.0);
+      v_col = a_col;
+    }
+  `;
+  const lineFS = `#version 300 es
+    precision highp float;
+    in vec4 v_col;
+    out vec4 outColor;
+    void main() { outColor = v_col; }
+  `;
+
+  const particleProg = createProgram(particleVS, particleFS);
+  const lineProg = createProgram(lineVS, lineFS);
+
+  const pLoc = {
+    view: gl.getUniformLocation(particleProg, "u_view"),
+    proj: gl.getUniformLocation(particleProg, "u_proj"),
+    alpha: gl.getUniformLocation(particleProg, "u_alpha"),
+    pointSize: gl.getUniformLocation(particleProg, "u_pointSize"),
+    projScale: gl.getUniformLocation(particleProg, "u_projScale"),
+    valScale: gl.getUniformLocation(particleProg, "u_valScale"),
+    sceneRadius: gl.getUniformLocation(particleProg, "u_sceneRadius"),
+    colorGain: gl.getUniformLocation(particleProg, "u_colorGain"),
+    palette: gl.getUniformLocation(particleProg, "u_palette"),
+    exposure: gl.getUniformLocation(particleProg, "u_exposure"),
+    additive: gl.getUniformLocation(particleProg, "u_additive"),
+  };
+
+  const lLoc = {
+    view: gl.getUniformLocation(lineProg, "u_view"),
+    proj: gl.getUniformLocation(lineProg, "u_proj"),
+  };
+
+  // Particle VAO & dual VBOs
+  const particleVAO = gl.createVertexArray();
+  const vbo0 = gl.createBuffer();
+  const vbo1 = gl.createBuffer();
+  gl.bindVertexArray(particleVAO);
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo0);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo1);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 0, 0);
+  gl.bindVertexArray(null);
+
+  // Grid & Axes VAO
+  const gridVAO = gl.createVertexArray();
+  const gridVBO = gl.createBuffer();
+  let gridVertexCount = 0;
+
+  function rebuildGrid(scale) {
+    const verts = [];
+    const extent = Math.max(1.0, Math.pow(10, Math.floor(Math.log10(scale * 1.5)))) * 2.0;
+    const divs = 10;
+    const step = (extent * 2) / divs;
+
+    const pushLine = (x0, y0, z0, x1, y1, z1, r, g, b, a) => {
+      verts.push(x0, y0, z0, r, g, b, a, x1, y1, z1, r, g, b, a);
+    };
+
+    for (let i = 0; i <= divs; i++) {
+      const c = -extent + i * step;
+      const major = i === divs / 2;
+      const a = major ? 0.22 : 0.08;
+      pushLine(c, 0, -extent, c, 0, extent, 0.45, 0.62, 0.92, a);
+      pushLine(-extent, 0, c, extent, 0, c, 0.45, 0.62, 0.92, a);
+    }
+
+    const ax = extent * 0.55;
+    pushLine(0, 0, 0, ax, 0, 0, 0.95, 0.35, 0.35, 0.65); // X
+    pushLine(0, 0, 0, 0, ax, 0, 0.35, 0.88, 0.48, 0.65); // Y
+    pushLine(0, 0, 0, 0, 0, ax, 0.38, 0.66, 1.00, 0.65); // Z
+
+    const data = new Float32Array(verts);
+    gridVertexCount = data.length / 7;
+
+    gl.bindVertexArray(gridVAO);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gridVBO);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 28, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 28, 12);
+    gl.bindVertexArray(null);
+  }
+
+  // ===========================================================================
+  // 5. Application State & Camera
+  // ===========================================================================
+  const state = {
+    traj: null,
+    playhead: 0,      // continuous frame index [0, nFrames - 1]
+    playing: true,
+    loop: true,
+    fpsTarget: 30,
+    gpuInterp: true,
+    additive: true,
+    showGrid: true,
+    autoOrbit: false,
+    palette: 0,
+    pointSize: 3.2,
+    exposure: 0.85,
+    colorGain: 1.0,
+    uploadedF0: -1,
+    uploadedF1: -1,
+    cam: {
+      yaw: 0.65,
+      pitch: 0.42,
+      distance: 10.0,
+      target: [0, 0, 0],
+      defaultDistance: 10.0,
+    },
+  };
+
+  function resetCamera() {
+    state.cam.yaw = 0.65;
+    state.cam.pitch = 0.42;
+    state.cam.distance = state.cam.defaultDistance;
+    state.cam.target = [0, 0, 0];
+  }
+
+  function loadTrajectory(traj) {
+    state.traj = traj;
+    state.playhead = 0;
+    state.uploadedF0 = -1;
+    state.uploadedF1 = -1;
+
+    // Frame camera automatically around 90th-percentile scene radius.
+    state.cam.defaultDistance = Math.max(traj.sceneRadius * 3.1, 1.5);
+    resetCamera();
+    rebuildGrid(traj.sceneRadius);
+
+    // Heuristic exposure tuning so 1k and 500k particle files both look crisp on load.
+    const autoExp = Math.min(1.4, Math.max(0.18, 1.35 / Math.pow(traj.nParticles / 1500, 0.28)));
+    state.exposure = Number(autoExp.toFixed(2));
+    ui.rngExposure.value = String(state.exposure);
+    ui.valExposure.textContent = state.exposure.toFixed(2);
+
+    // Allocate GPU buffers once for this trajectory.
+    const byteSize = traj.nParticles * 16;
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo0);
+    gl.bufferData(gl.ARRAY_BUFFER, byteSize, gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo1);
+    gl.bufferData(gl.ARRAY_BUFFER, byteSize, gl.DYNAMIC_DRAW);
+
+    // Update UI headers & slider range.
+    ui.badge.textContent = traj.isPreview ? "Preview" : `NBOD v${traj.version}`;
+    ui.badge.classList.toggle("preview", traj.isPreview);
+    ui.fileLabel.textContent = traj.label;
+    ui.statN.textContent = traj.nParticles.toLocaleString();
+    ui.rngFrame.max = String(Math.max(0, traj.nFrames - 1));
+    ui.rngFrame.value = "0";
+    ui.energyPanel.style.display = traj.total ? "" : "none";
+
+    drawEnergyChart(0);
+  }
+
+  // ===========================================================================
+  // 6. Energy Conservation Plot (Canvas 2D)
+  // ===========================================================================
+  const energyCanvas = document.getElementById("energy-canvas");
+  const ectx = energyCanvas.getContext("2d");
+
+  function drawEnergyChart(frameIdx) {
+    const traj = state.traj;
+    if (!traj || !traj.total) return;
+
+    const w = energyCanvas.width;
+    const h = energyCanvas.height;
+    ectx.clearRect(0, 0, w, h);
+
+    const n = traj.nFrames;
+    const K = traj.kinetic, U = traj.potential, E = traj.total;
+
+    let minV = Infinity, maxV = -Infinity;
+    for (let i = 0; i < n; i++) {
+      minV = Math.min(minV, K[i], U[i], E[i]);
+      maxV = Math.max(maxV, K[i], U[i], E[i]);
+    }
+    const pad = (maxV - minV) * 0.12 || 1.0;
+    minV -= pad; maxV += pad;
+
+    const mapX = (i) => 14 + (i / Math.max(1, n - 1)) * (w - 28);
+    const mapY = (v) => h - 14 - ((v - minV) / (maxV - minV)) * (h - 28);
+
+    // Zero baseline if within view
+    if (minV < 0 && maxV > 0) {
+      const zy = mapY(0);
+      ectx.strokeStyle = "rgba(255,255,255,0.12)";
+      ectx.lineWidth = 1;
+      ectx.setLineDash([4, 4]);
+      ectx.beginPath();
+      ectx.moveTo(10, zy);
+      ectx.lineTo(w - 10, zy);
+      ectx.stroke();
+      ectx.setLineDash([]);
+    }
+
+    const drawCurve = (arr, color, width) => {
+      ectx.strokeStyle = color;
+      ectx.lineWidth = width;
+      ectx.beginPath();
+      for (let i = 0; i < n; i++) {
+        const x = mapX(i), y = mapY(arr[i]);
+        if (i === 0) ectx.moveTo(x, y);
+        else ectx.lineTo(x, y);
+      }
+      ectx.stroke();
+    };
+
+    drawCurve(K, "#56d4dd", 2.0);
+    drawCurve(U, "#ff7b72", 2.0);
+    drawCurve(E, "#f0b429", 2.5);
+
+    // Playhead cursor
+    const px = mapX(frameIdx);
+    ectx.strokeStyle = "rgba(255,255,255,0.75)";
+    ectx.lineWidth = 1.5;
+    ectx.beginPath();
+    ectx.moveTo(px, 8);
+    ectx.lineTo(px, h - 8);
+    ectx.stroke();
+
+    // Update numeric readouts
+    const i0 = Math.min(n - 1, Math.max(0, Math.round(frameIdx)));
+    const e0 = E[0];
+    const relDe = Math.abs(E[i0] - e0) / Math.max(Math.abs(e0), 1e-30);
+    const virial = (2 * K[i0]) / Math.max(Math.abs(U[i0]), 1e-30);
+
+    ui.statDe.textContent = relDe.toExponential(2);
+    ui.statDe.classList.toggle("good", relDe < 1e-2);
+    ui.statVirial.textContent = virial.toFixed(3);
+  }
+
+  // ===========================================================================
+  // 7. UI Wiring & Input Handling
+  // ===========================================================================
+  const ui = {
+    hud: document.getElementById("hud"),
+    hudRestore: document.getElementById("hud-restore"),
+    badge: document.getElementById("mode-badge"),
+    fileLabel: document.getElementById("file-label"),
+    statN: document.getElementById("stat-n"),
+    statTime: document.getElementById("stat-time"),
+    statFps: document.getElementById("stat-fps"),
+    energyPanel: document.getElementById("energy-panel"),
+    statDe: document.getElementById("stat-de"),
+    statVirial: document.getElementById("stat-virial"),
+    btnOpen: document.getElementById("btn-open"),
+    fileInput: document.getElementById("file-input"),
+    remoteBox: document.getElementById("remote-box"),
+    selRemoteFile: document.getElementById("sel-remote-file"),
+    btnLoadRemote: document.getElementById("btn-load-remote"),
+    btnRefreshRemote: document.getElementById("btn-refresh-remote"),
+    remoteProgressWrap: document.getElementById("remote-progress-wrap"),
+    remoteProgressBar: document.getElementById("remote-progress-bar"),
+    remoteStatus: document.getElementById("remote-status"),
+    btnResetCam: document.getElementById("btn-reset-cam"),
+    selPalette: document.getElementById("sel-palette"),
+    rngSize: document.getElementById("rng-size"),
+    valSize: document.getElementById("val-size"),
+    rngExposure: document.getElementById("rng-exposure"),
+    valExposure: document.getElementById("val-exposure"),
+    rngGain: document.getElementById("rng-gain"),
+    valGain: document.getElementById("val-gain"),
+    btnAdditive: document.getElementById("btn-additive"),
+    btnInterp: document.getElementById("btn-interp"),
+    btnGrid: document.getElementById("btn-grid"),
+    btnOrbit: document.getElementById("btn-orbit"),
+    btnPlay: document.getElementById("btn-play"),
+    btnPrev: document.getElementById("btn-prev"),
+    btnNext: document.getElementById("btn-next"),
+    rngFrame: document.getElementById("rng-frame"),
+    lblFrame: document.getElementById("lbl-frame"),
+    lblTime: document.getElementById("lbl-time"),
+    selSpeed: document.getElementById("sel-speed"),
+    btnLoop: document.getElementById("btn-loop"),
+    dropOverlay: document.getElementById("drop-overlay"),
+  };
+
+  function syncPlayButton() {
+    ui.btnPlay.innerHTML = state.playing ? "&#10074;&#10074;" : "&#9654;";
+  }
+
+  function toggleHud() {
+    const hidden = ui.hud.classList.toggle("hidden");
+    ui.hudRestore.classList.toggle("visible", hidden);
+  }
+
+  ui.hudRestore.addEventListener("click", toggleHud);
+  ui.btnOpen.addEventListener("click", () => ui.fileInput.click());
+  ui.btnResetCam.addEventListener("click", resetCamera);
+
+  async function handleFile(file) {
+    try {
+      const buf = await file.arrayBuffer();
+      const traj = parseNbodyBuffer(buf, file.name);
+      loadTrajectory(traj);
+    } catch (err) {
+      alert(`Failed to load ${file.name}:\n${err.message}`);
+    }
+  }
+
+  ui.fileInput.addEventListener("change", (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (file) handleFile(file);
+    e.target.value = "";
+  });
+
+  // Drag & drop anywhere on window
+  let dragDepth = 0;
+  window.addEventListener("dragenter", (e) => {
+    e.preventDefault();
+    dragDepth++;
+    ui.dropOverlay.classList.add("visible");
+  });
+  window.addEventListener("dragover", (e) => e.preventDefault());
+  window.addEventListener("dragleave", () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) ui.dropOverlay.classList.remove("visible");
+  });
+  window.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    ui.dropOverlay.classList.remove("visible");
+    const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (file) handleFile(file);
+  });
+
+  ui.selPalette.addEventListener("change", () => { state.palette = Number(ui.selPalette.value); });
+  ui.rngSize.addEventListener("input", () => {
+    state.pointSize = Number(ui.rngSize.value);
+    ui.valSize.textContent = state.pointSize.toFixed(1);
+  });
+  ui.rngExposure.addEventListener("input", () => {
+    state.exposure = Number(ui.rngExposure.value);
+    ui.valExposure.textContent = state.exposure.toFixed(2);
+  });
+  ui.rngGain.addEventListener("input", () => {
+    state.colorGain = Number(ui.rngGain.value);
+    ui.valGain.textContent = state.colorGain.toFixed(2);
+  });
+
+  ui.btnAdditive.addEventListener("click", () => {
+    state.additive = !state.additive;
+    ui.btnAdditive.classList.toggle("active", state.additive);
+  });
+  ui.btnInterp.addEventListener("click", () => {
+    state.gpuInterp = !state.gpuInterp;
+    ui.btnInterp.classList.toggle("active", state.gpuInterp);
+  });
+  ui.btnGrid.addEventListener("click", () => {
+    state.showGrid = !state.showGrid;
+    ui.btnGrid.classList.toggle("active", state.showGrid);
+  });
+  ui.btnOrbit.addEventListener("click", () => {
+    state.autoOrbit = !state.autoOrbit;
+    ui.btnOrbit.classList.toggle("active", state.autoOrbit);
+  });
+
+  ui.btnPlay.addEventListener("click", () => {
+    state.playing = !state.playing;
+    syncPlayButton();
+  });
+  ui.btnPrev.addEventListener("click", () => {
+    state.playing = false;
+    syncPlayButton();
+    if (!state.traj) return;
+    state.playhead = Math.max(0, Math.floor(state.playhead) - 1);
+  });
+  ui.btnNext.addEventListener("click", () => {
+    state.playing = false;
+    syncPlayButton();
+    if (!state.traj) return;
+    state.playhead = Math.min(state.traj.nFrames - 1, Math.floor(state.playhead) + 1);
+  });
+  ui.rngFrame.addEventListener("input", () => {
+    state.playhead = Number(ui.rngFrame.value);
+  });
+  ui.selSpeed.addEventListener("change", () => {
+    state.fpsTarget = Number(ui.selSpeed.value);
+  });
+  ui.btnLoop.addEventListener("click", () => {
+    state.loop = !state.loop;
+    ui.btnLoop.classList.toggle("active", state.loop);
+  });
+
+  // Orbit / Pan / Zoom mouse controls
+  let dragMode = null; // "orbit" | "pan"
+  let lastX = 0, lastY = 0;
+
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  canvas.addEventListener("mousedown", (e) => {
+    dragMode = (e.button === 2 || e.shiftKey) ? "pan" : "orbit";
+    lastX = e.clientX;
+    lastY = e.clientY;
+  });
+  window.addEventListener("mouseup", () => { dragMode = null; });
+  window.addEventListener("mousemove", (e) => {
+    if (!dragMode) return;
+    const dx = e.clientX - lastX;
+    const dy = e.clientY - lastY;
+    lastX = e.clientX;
+    lastY = e.clientY;
+
+    if (dragMode === "orbit") {
+      state.cam.yaw -= dx * 0.0055;
+      state.cam.pitch = Math.max(-1.52, Math.min(1.52, state.cam.pitch + dy * 0.0055));
+    } else {
+      const panScale = state.cam.distance * 0.0014;
+      const cy = Math.cos(state.cam.yaw), sy = Math.sin(state.cam.yaw);
+      const cp = Math.cos(state.cam.pitch), sp = Math.sin(state.cam.pitch);
+      // Camera right & up vectors
+      const rx = cy, rz = -sy;
+      const ux = -sy * sp, uy = cp, uz = -cy * sp;
+      state.cam.target[0] += (-dx * rx + dy * ux) * panScale;
+      state.cam.target[1] += (dy * uy) * panScale;
+      state.cam.target[2] += (-dx * rz + dy * uz) * panScale;
+    }
+  });
+  canvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const factor = Math.exp(e.deltaY * 0.0012);
+    state.cam.distance = Math.max(0.05, Math.min(1e5, state.cam.distance * factor));
+  }, { passive: false });
+  canvas.addEventListener("dblclick", resetCamera);
+
+  // Keyboard shortcuts
+  window.addEventListener("keydown", (e) => {
+    if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+    if (e.code === "Space") {
+      e.preventDefault();
+      state.playing = !state.playing;
+      syncPlayButton();
+    } else if (e.code === "ArrowLeft") {
+      ui.btnPrev.click();
+    } else if (e.code === "ArrowRight") {
+      ui.btnNext.click();
+    } else if (e.key === "r" || e.key === "R") {
+      resetCamera();
+    } else if (e.key === "g" || e.key === "G") {
+      ui.btnGrid.click();
+    } else if (e.key === "o" || e.key === "O") {
+      ui.btnOrbit.click();
+    } else if (e.key === "h" || e.key === "H") {
+      toggleHud();
+    }
+  });
+
+  // ===========================================================================
+  // 8. Main Render Loop
+  // ===========================================================================
+  function resizeCanvas() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.floor(window.innerWidth * dpr);
+    const h = Math.floor(window.innerHeight * dpr);
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+  }
+  window.addEventListener("resize", resizeCanvas);
+
+  let prevTs = performance.now();
+  let fpsFrames = 0;
+  let fpsAccum = 0;
+
+  function render(ts) {
+    requestAnimationFrame(render);
+    resizeCanvas();
+
+    const dt = Math.min(0.1, (ts - prevTs) * 0.001);
+    prevTs = ts;
+
+    fpsFrames++;
+    fpsAccum += dt;
+    if (fpsAccum >= 0.4) {
+      ui.statFps.textContent = Math.round(fpsFrames / fpsAccum).toString();
+      fpsFrames = 0;
+      fpsAccum = 0;
+    }
+
+    const traj = state.traj;
+    if (!traj) return;
+
+    if (state.autoOrbit) {
+      state.cam.yaw += dt * 0.28;
+    }
+
+    if (state.playing && traj.nFrames > 1) {
+      state.playhead += dt * state.fpsTarget;
+      const maxF = traj.nFrames - 1;
+      if (state.playhead > maxF) {
+        if (state.loop) {
+          state.playhead = state.playhead % maxF;
+        } else {
+          state.playhead = maxF;
+          state.playing = false;
+          syncPlayButton();
+        }
+      }
+    }
+
+    const maxF = traj.nFrames - 1;
+    const f0 = Math.min(maxF, Math.max(0, Math.floor(state.playhead)));
+    const f1 = Math.min(maxF, f0 + 1);
+    const alpha = state.gpuInterp ? (state.playhead - f0) : 0.0;
+
+    // Upload frames to GPU only when integer indices change.
+    if (f0 !== state.uploadedF0) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo0);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, traj.frames[f0]);
+      state.uploadedF0 = f0;
+    }
+    if (f1 !== state.uploadedF1) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo1);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, traj.frames[f1]);
+      state.uploadedF1 = f1;
+    }
+
+    // Update timeline UI & energy playhead.
+    const simTime = traj.times[f0] + (traj.times[f1] - traj.times[f0]) * alpha;
+    ui.statTime.textContent = simTime.toFixed(3);
+    ui.lblFrame.textContent = `Frame ${f0} / ${maxF}`;
+    ui.lblTime.textContent = `t = ${simTime.toFixed(4)}`;
+    if (document.activeElement !== ui.rngFrame) {
+      ui.rngFrame.value = String(state.playhead);
+    }
+    drawEnergyChart(state.playhead);
+
+    // Camera matrices
+    const cp = Math.cos(state.cam.pitch), sp = Math.sin(state.cam.pitch);
+    const cy = Math.cos(state.cam.yaw), sy = Math.sin(state.cam.yaw);
+    const eye = [
+      state.cam.target[0] + state.cam.distance * cp * sy,
+      state.cam.target[1] + state.cam.distance * sp,
+      state.cam.target[2] + state.cam.distance * cp * cy,
+    ];
+    const fov = Math.PI / 3.6;
+    const aspect = canvas.width / Math.max(1, canvas.height);
+    const view = mat4LookAt(eye, state.cam.target, [0, 1, 0]);
+    const near = Math.max(1e-3, state.cam.distance * 0.002);
+    const far = Math.max(200.0, state.cam.distance * 40.0);
+    const proj = mat4Perspective(fov, aspect, near, far);
+
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(0.02, 0.027, 0.055, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    gl.enable(gl.BLEND);
+    gl.disable(gl.DEPTH_TEST);
+
+    // Draw reference grid & axes
+    if (state.showGrid && gridVertexCount > 0) {
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.useProgram(lineProg);
+      gl.uniformMatrix4fv(lLoc.view, false, view);
+      gl.uniformMatrix4fv(lLoc.proj, false, proj);
+      gl.bindVertexArray(gridVAO);
+      gl.drawArrays(gl.LINES, 0, gridVertexCount);
+    }
+
+    // Draw particles
+    if (state.additive) {
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+    } else {
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    }
+    gl.useProgram(particleProg);
+    gl.uniformMatrix4fv(pLoc.view, false, view);
+    gl.uniformMatrix4fv(pLoc.proj, false, proj);
+    gl.uniform1f(pLoc.alpha, alpha);
+    gl.uniform1f(pLoc.pointSize, state.pointSize * Math.min(window.devicePixelRatio || 1, 2));
+    gl.uniform1f(pLoc.projScale, canvas.height * 0.5 / Math.tan(fov * 0.5) * 0.0045);
+    gl.uniform1f(pLoc.valScale, traj.valScale);
+    gl.uniform1f(pLoc.sceneRadius, traj.sceneRadius);
+    gl.uniform1f(pLoc.colorGain, state.colorGain);
+    gl.uniform1i(pLoc.palette, state.palette);
+    gl.uniform1f(pLoc.exposure, state.exposure);
+    gl.uniform1i(pLoc.additive, state.additive ? 1 : 0);
+
+    gl.bindVertexArray(particleVAO);
+    gl.drawArrays(gl.POINTS, 0, traj.nParticles);
+    gl.bindVertexArray(null);
+  }
+
+  function formatBytes(bytes) {
+    if (bytes >= 1e9) return (bytes / 1e9).toFixed(2) + " GB";
+    if (bytes >= 1e6) return (bytes / 1e6).toFixed(1) + " MB";
+    if (bytes >= 1e3) return (bytes / 1e3).toFixed(1) + " KB";
+    return bytes + " B";
+  }
+
+  async function fetchBinaryWithProgress(url, label) {
+    ui.remoteProgressWrap.classList.add("visible");
+    ui.remoteProgressBar.style.width = "0%";
+    ui.remoteStatus.textContent = `Downloading ${label}...`;
+    ui.btnLoadRemote.disabled = true;
+
+    try {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
+
+      const total = Number(res.headers.get("Content-Length") || 0);
+      if (!res.body || !total) {
+        const buf = await res.arrayBuffer();
+        ui.remoteProgressBar.style.width = "100%";
+        ui.remoteStatus.textContent = `Loaded ${label} (${formatBytes(buf.byteLength)})`;
+        return buf;
+      }
+
+      const reader = res.body.getReader();
+      const out = new Uint8Array(total);
+      let received = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        out.set(value, received);
+        received += value.length;
+        const pct = Math.min(100, (received / total) * 100);
+        ui.remoteProgressBar.style.width = `${pct.toFixed(1)}%`;
+        ui.remoteStatus.textContent = `Loading ${label}: ${formatBytes(received)} / ${formatBytes(total)}`;
+      }
+      ui.remoteStatus.textContent = `Loaded ${label} (${formatBytes(received)})`;
+      return out.buffer;
+    } finally {
+      ui.btnLoadRemote.disabled = false;
+      setTimeout(() => ui.remoteProgressWrap.classList.remove("visible"), 700);
+    }
+  }
+
+  async function loadRemotePath(relPath) {
+    if (!relPath) return;
+    const encoded = relPath.split("/").map(encodeURIComponent).join("/");
+    try {
+      const buf = await fetchBinaryWithProgress(`/files/${encoded}`, relPath);
+      loadTrajectory(parseNbodyBuffer(buf, `remote: ${relPath}`));
+    } catch (err) {
+      ui.remoteStatus.textContent = `Error: ${err.message}`;
+      alert(`Failed to load remote file ${relPath}:\n${err.message}`);
+    }
+  }
+
+  async function refreshRemoteFiles() {
+    if (window.location.protocol === "file:") return [];
+    try {
+      const res = await fetch("/api/files", { cache: "no-store" });
+      if (!res.ok) return [];
+      const data = await res.json();
+      const files = Array.isArray(data.files) ? data.files : [];
+
+      ui.remoteBox.classList.remove("hidden");
+      const prev = ui.selRemoteFile.value;
+      ui.selRemoteFile.innerHTML = "";
+      if (files.length === 0) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "(No .nbody files found on server)";
+        ui.selRemoteFile.appendChild(opt);
+        ui.btnLoadRemote.disabled = true;
+        ui.remoteStatus.textContent = "Run `cargo run --release -- run ...` then click Refresh.";
+      } else {
+        for (const f of files) {
+          const opt = document.createElement("option");
+          opt.value = f.path;
+          opt.textContent = `${f.path} (${formatBytes(f.size)})`;
+          ui.selRemoteFile.appendChild(opt);
+        }
+        if (prev && files.some((f) => f.path === prev)) {
+          ui.selRemoteFile.value = prev;
+        }
+        ui.btnLoadRemote.disabled = false;
+        ui.remoteStatus.textContent = `${files.length} remote file${files.length > 1 ? "s" : ""} available`;
+      }
+      return files;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  ui.btnRefreshRemote.addEventListener("click", refreshRemoteFiles);
+  ui.btnLoadRemote.addEventListener("click", () => loadRemotePath(ui.selRemoteFile.value));
+  ui.selRemoteFile.addEventListener("dblclick", () => loadRemotePath(ui.selRemoteFile.value));
+
+  // Boot: discover remote server files, load ?file=... if specified, else built-in preview.
+  async function boot() {
+    const params = new URLSearchParams(window.location.search);
+    const fileUrl = params.get("file");
+    const remoteFiles = await refreshRemoteFiles();
+
+    if (fileUrl) {
+      try {
+        const buf = await fetchBinaryWithProgress(fileUrl, fileUrl);
+        loadTrajectory(parseNbodyBuffer(buf, fileUrl));
+        requestAnimationFrame(render);
+        return;
+      } catch (err) {
+        console.warn("Could not fetch ?file=", fileUrl, err);
+      }
+    }
+
+    // If served by `nbody-gravity-sim serve` and a modest-sized .nbody exists, load newest automatically.
+    if (remoteFiles.length > 0 && remoteFiles[0].size <= 80 * 1024 * 1024) {
+      try {
+        await loadRemotePath(remoteFiles[0].path);
+        requestAnimationFrame(render);
+        return;
+      } catch (err) {
+        console.warn("Auto-load of remote file failed, falling back to preview:", err);
+      }
+    }
+
+    loadTrajectory(generatePreviewTrajectory());
+    requestAnimationFrame(render);
+  }
+
+  boot();
+})();
+</script>
+</body>
+</html>

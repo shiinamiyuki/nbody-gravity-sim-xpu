@@ -1,6 +1,7 @@
 use std::f64::consts::PI;
 
-use crate::types::{Body, Particles, Vec3};
+use crate::solver::BarnesHutSolver;
+use crate::types::{Body, GravitySolver, Particles, SimParams, Vec3};
 
 /// Fast, deterministic PRNG (SplitMix64) for reproducible initial conditions and regression tests.
 #[derive(Debug, Clone)]
@@ -178,6 +179,162 @@ pub fn colliding_plummer_clusters(
     }
     for i in 0..c2.len() {
         out.push(Body::new(c2.pos(i) + offset2, c2.vel(i) + v2, c2.mass[i]));
+    }
+    out.recenter_com();
+    out
+}
+
+/// Self-consistent rotating disk galaxy (Plummer bulge + thin exponential stellar disk).
+///
+/// Circular orbital speeds of disk stars are initialized directly from the galaxy's actual
+/// softened radial gravitational acceleration (`v_c = sqrt(r * |a_r|)`), ensuring the disk
+/// stays in clean rotational equilibrium prior to tidal encounters.
+pub fn disk_galaxy(
+    n: usize,
+    total_mass: f64,
+    disk_radius: f64,
+    g: f64,
+    softening: f64,
+    seed: u64,
+) -> Particles {
+    let mut rng = Rng::new(seed);
+    if n == 0 {
+        return Particles::new();
+    }
+
+    let n_bulge = ((n as f64) * 0.30).round() as usize;
+    let n_bulge = n_bulge.clamp(1, n);
+    let n_disk = n - n_bulge;
+
+    let bulge_mass = if n_disk > 0 { 0.55 * total_mass } else { total_mass };
+    let disk_mass = total_mass - bulge_mass;
+
+    // 1. Compact virialized Plummer bulge/core.
+    let bulge_scale = 0.22 * disk_radius;
+    let bulge = plummer_sphere(n_bulge, bulge_mass, bulge_scale, g, seed);
+    let mut p = Particles::with_capacity(n);
+    for i in 0..bulge.len() {
+        // Keep core compact by clamping extreme Plummer outliers.
+        let mut pos = bulge.pos(i);
+        let r = pos.norm();
+        if r > 0.85 * disk_radius {
+            pos = pos * ((0.85 * disk_radius) / r);
+        }
+        p.push(Body::new(pos, bulge.vel(i), bulge.mass[i]));
+    }
+
+    // 2. Thin exponential stellar disk (positions first, velocities from exact radial gravity).
+    if n_disk > 0 {
+        let m_star = disk_mass / n_disk as f64;
+        let r_scale = 0.36 * disk_radius;
+        let z_scale = 0.045 * disk_radius;
+        let r_min = 0.08 * disk_radius;
+
+        for _ in 0..n_disk {
+            // Sample exponential disk radius p(r) ~ r * exp(-r / r_scale) via gamma(2) = -ln(u1*u2).
+            let r = loop {
+                let u1 = rng.next_f64();
+                let u2 = rng.next_f64();
+                let cand = -r_scale * (u1 * u2).ln();
+                if cand >= r_min && cand <= disk_radius {
+                    break cand;
+                }
+            };
+            let phi = rng.range(0.0, 2.0 * PI);
+            // Approximate Gaussian vertical profile via Irwin-Hall (sum of 3 uniforms).
+            let z = z_scale * (rng.next_f64() + rng.next_f64() + rng.next_f64() - 1.5);
+            let pos = Vec3::new(r * phi.cos(), r * phi.sin(), z);
+            p.push(Body::new(pos, Vec3::ZERO, m_star));
+        }
+
+        // Compute actual self-gravity to set exact centrifugal equilibrium speeds for disk stars.
+        let forces = BarnesHutSolver::new(0.4).compute_forces(
+            &p,
+            &SimParams {
+                g,
+                softening,
+                num_threads: None,
+            },
+        );
+
+        for i in n_bulge..n {
+            let x = p.x[i];
+            let y = p.y[i];
+            let r_xy = x.hypot(y).max(1e-9);
+            // Inward radial acceleration: a_in = -(ax * x + ay * y) / r_xy
+            let a_in = -(forces.ax[i] * x + forces.ay[i] * y) / r_xy;
+            let v_circ = (r_xy * a_in.max(0.0)).sqrt();
+
+            // Counter-clockwise tangential unit vector (-y/r, x/r, 0) + small Toomre dispersion.
+            let disp = 0.06 * v_circ;
+            let vr = disp * (rng.next_f64() + rng.next_f64() - 1.0);
+            let vz = 0.5 * disp * (rng.next_f64() + rng.next_f64() - 1.0);
+            let tx = -y / r_xy;
+            let ty = x / r_xy;
+            let rx = x / r_xy;
+            let ry = y / r_xy;
+
+            p.vx[i] = v_circ * tx + vr * rx;
+            p.vy[i] = v_circ * ty + vr * ry;
+            p.vz[i] = vz;
+        }
+    }
+
+    p.recenter_com();
+    p
+}
+
+fn rotate_xy(v: Vec3, tilt_x: f64, tilt_y: f64) -> Vec3 {
+    let (sx, cx) = tilt_x.sin_cos();
+    let y1 = v.y * cx - v.z * sx;
+    let z1 = v.y * sx + v.z * cx;
+    let (sy, cy) = tilt_y.sin_cos();
+    Vec3::new(v.x * cy + z1 * sy, y1, -v.x * sy + z1 * cy)
+}
+
+/// Two gravitationally bound, inclined prograde disk galaxies on a grazing merger orbit
+/// (Toomre & Toomre 1972 Antennae-like encounter).
+///
+/// Recommended integration window: `t = 0..24` (e.g., `1200` steps with `dt = 0.02`,
+/// `softening = 0.06`) to capture first passage, dramatic tidal bridge & sweeping tidal
+/// tails, apocenter turnaround, and final gravitational merger.
+pub fn colliding_disk_galaxies(
+    n_per_galaxy: usize,
+    galaxy_mass: f64,
+    disk_radius: f64,
+    g: f64,
+    softening: f64,
+    seed: u64,
+) -> Particles {
+    let g1 = disk_galaxy(n_per_galaxy, galaxy_mass, disk_radius, g, softening, seed);
+    let g2 = disk_galaxy(
+        n_per_galaxy,
+        galaxy_mass,
+        disk_radius,
+        g,
+        softening,
+        seed.wrapping_add(0x9e37_79b9_7f4a_7c15),
+    );
+
+    // Strongly bound prograde elliptical merger orbit (v_rel ~ 0.49 * v_esc, r_peri ~ 0.85).
+    let scale = disk_radius / 1.8;
+    let vel_scale = (g * galaxy_mass / scale).sqrt();
+
+    let offset1 = Vec3::new(-2.8 * scale, -1.0 * scale, 0.0);
+    let offset2 = Vec3::new(2.8 * scale, 1.0 * scale, 0.0);
+    let v1 = Vec3::new(0.18 * vel_scale, -0.09 * vel_scale, 0.0);
+    let v2 = Vec3::new(-0.18 * vel_scale, 0.09 * vel_scale, 0.0);
+
+    let mut out = Particles::with_capacity(g1.len() + g2.len());
+    for i in 0..g1.len() {
+        let pos = rotate_xy(g1.pos(i), 0.42, -0.22) + offset1;
+        let vel = rotate_xy(g1.vel(i), 0.42, -0.22) + v1;
+        out.push(Body::new(pos, vel, g1.mass[i]));
+    }
+    for i in 0..g2.len() {
+        let pos = rotate_xy(g2.pos(i), -0.48, 0.28) + offset2;
+        let vel = rotate_xy(g2.vel(i), -0.48, 0.28) + v2;
+        out.push(Body::new(pos, vel, g2.mass[i]));
     }
     out.recenter_com();
     out

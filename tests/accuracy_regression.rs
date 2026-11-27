@@ -721,3 +721,56 @@ fn integrator_plummer_multi_step_conservation_and_solver_agreement() {
         "Barnes-Hut 40-step RMS trajectory drift vs Direct too large: {bh_rms_pos:e}"
     );
 }
+
+// ============================================================================
+// 7. Binary Trajectory Export Format (NBOD v2) Contract Test
+// ============================================================================
+
+#[test]
+fn binary_trajectory_export_v2_round_trip() {
+    use nbody_gravity_sim::export::{BinaryTrajectoryWriter, NBODY_MAGIC, NBODY_VERSION};
+    use std::fs;
+
+    let path = std::env::temp_dir().join("nbody_gravity_sim_export_test.nbody");
+    let p0 = ic::two_body_kepler(1.0, 0.5, 1.5, 0.4, 1.0);
+    let params = SimParams {
+        g: 1.0,
+        softening: 0.0,
+        num_threads: Some(1),
+    };
+    let mut sim = Simulation::new(p0, params, DirectSolver::new());
+    let d0 = sim.diagnostics();
+
+    let mut writer = BinaryTrajectoryWriter::create(&path, sim.particles.len(), 0).unwrap();
+    writer.write_frame(&d0, &sim.particles).unwrap();
+    sim.step(0.02);
+    let d1 = sim.diagnostics();
+    writer.write_frame(&d1, &sim.particles).unwrap();
+    let written = writer.finish().unwrap();
+    assert_eq!(written, 2);
+
+    let bytes = fs::read(&path).unwrap();
+    let _ = fs::remove_file(&path);
+
+    // Header: 24 bytes; each frame: 32 bytes diagnostics + 16 * N bytes particles.
+    let expected_len = 24 + 2 * (32 + 16 * 2);
+    assert_eq!(bytes.len(), expected_len);
+    assert_eq!(&bytes[0..4], NBODY_MAGIC);
+    assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), NBODY_VERSION);
+    assert_eq!(u64::from_le_bytes(bytes[8..16].try_into().unwrap()), 2);
+    assert_eq!(u64::from_le_bytes(bytes[16..24].try_into().unwrap()), 2);
+
+    // Verify frame 1 diagnostics & particle 0 coordinates + speed match.
+    let f1_off = 24 + (32 + 32);
+    let t1 = f64::from_le_bytes(bytes[f1_off..f1_off + 8].try_into().unwrap());
+    let e1 = f64::from_le_bytes(bytes[f1_off + 24..f1_off + 32].try_into().unwrap());
+    assert!((t1 - d1.time).abs() < 1e-15);
+    assert!((e1 - d1.total_energy).abs() < 1e-15);
+
+    let p_off = f1_off + 32;
+    let x0 = f32::from_le_bytes(bytes[p_off..p_off + 4].try_into().unwrap());
+    let s0 = f32::from_le_bytes(bytes[p_off + 12..p_off + 16].try_into().unwrap());
+    let expected_s0 = sim.particles.vel(0).norm() as f32;
+    assert!((x0 - sim.particles.x[0] as f32).abs() < 1e-6);
+    assert!((s0 - expected_s0).abs() < 1e-6);
+}
